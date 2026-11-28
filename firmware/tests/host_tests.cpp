@@ -57,7 +57,9 @@ struct Trace {
   uint32_t t;
   int confirmations;
 
-  explicit Trace(uint32_t start = 1000, const FallConfig& cfg = defaultFallConfig())
+  // Algorithm 3 as written in Chapter 4: these traces test the state machine itself.
+  // The wristband's V5.5 rules (short free-fall, forearm) are tested further down.
+  explicit Trace(uint32_t start = 1000, const FallConfig& cfg = thesisFallConfig())
       : detector(cfg), t(start), confirmations(0) {}
 
   Trace& hold(float g, uint32_t durationMs) {
@@ -443,8 +445,8 @@ static bool confirms(const FallDetector& d, const RecordedFall& r) {
 static void testRecordedFallValues() {
   section("stored values: every deliberate arm drop still confirmed, the three false alarms not");
   const std::vector<RecordedFall> falls = loadRecordedFalls();
-  const FallDetector now;
-  FallConfig beforeConfig = defaultFallConfig();
+  const FallDetector now(thesisFallConfig());
+  FallConfig beforeConfig = thesisFallConfig();
   beforeConfig.softImpactG = 0.0f;  // the rule until 21 Nov 2026: 0.20 g after every impact
   const FallDetector before(beforeConfig);
   int drops = 0, dropsKept = 0, falseAlarms = 0, falseRaised = 0, falseRaisedBefore = 0;
@@ -1078,19 +1080,21 @@ static float motionNoise(float sd) {   // repeatable, roughly normal (sum of uni
   return s * sd * 1.41f;
 }
 
-/** Feeds seconds of a trace; returns the share of the last half that showed state. */
+/** Feeds seconds of a trace; returns the share of the last half that showed state.
+ *  forearm: g of gravity along the forearm (0.95 hanging, 0.2 seated or level; NaN: not given). */
 template <typename F>
-static float feedMotion(MotionClassifier& m, float seconds, F trace, MotionState want, float& t) {
+static float feedMotion(MotionClassifier& m, float seconds, F trace, MotionState want, float& t, float forearm = 0.95f) {
   int n = (int)(seconds * 50.0f), hits = 0, counted = 0;
   for (int i = 0; i < n; i++, t += 0.02f) {
-    MotionState s = m.update(trace(t));
+    const float g = trace(t);
+    MotionState s = m.update(g, forearm == forearm ? -forearm * g : NAN);
     if (i >= n / 2) { counted++; if (s == want) hits++; }
   }
   return counted ? (float)hits / counted : 0.0f;
 }
 
 static void testMotionClassifier() {
-  section("motion state: still, walking, hand movement (V5.4)");
+  section("motion state: still, walking, hand movement (V5.4, V5.5 forearm)");
   const float pi = 3.14159265f;
   float t = 0.0f;
 
@@ -1122,7 +1126,7 @@ static void testMotionClassifier() {
     float th = 0.0f;
     float level = 1.0f;
     auto gestures = [&](float) { level += motionNoise(0.05f); level += (1.0f - level) * 0.05f; return level + motionNoise(0.03f); };
-    float walking = feedMotion(h, 10, gestures, MOTION_STATE_WALKING, th);
+    float walking = feedMotion(h, 10, gestures, MOTION_STATE_WALKING, th, 0.2f);
     CHECK(walking < 0.1f);
     CHECK(h.state() == MOTION_STATE_HAND_MOVEMENT);
   }
@@ -1132,7 +1136,34 @@ static void testMotionClassifier() {
     MotionClassifier h;
     float th = 0.0f;
     auto typing = [&](float x) { return 1.0f + 0.08f * std::sin(2 * pi * 5.0f * x) + motionNoise(0.02f); };
-    CHECK(feedMotion(h, 8, typing, MOTION_STATE_WALKING, th) < 0.1f);
+    CHECK(feedMotion(h, 8, typing, MOTION_STATE_WALKING, th, 0.2f) < 0.1f);
+  }
+
+  // V5.5: a step-like rhythm with the forearm level (eating, hand to mouth once a second)
+  {
+    MotionClassifier h;
+    float th = 0.0f;
+    auto eating = [&](float x) { return 1.0f + 0.15f * std::sin(2 * pi * 1.0f * x) + motionNoise(0.03f); };
+    CHECK(feedMotion(h, 8, eating, MOTION_STATE_WALKING, th, 0.3f) < 0.1f);
+    CHECK(h.state() == MOTION_STATE_HAND_MOVEMENT);
+    CHECK(h.forearm() > 0.25f && h.forearm() < 0.35f);
+    MotionClassifier w;   // the same rhythm with the arm hanging is walking
+    float tw = 0.0f;
+    CHECK(feedMotion(w, 8, eating, MOTION_STATE_WALKING, tw, 0.95f) > 0.9f);
+    MotionClassifier u;   // without the axis the forearm is not checked
+    float tu = 0.0f;
+    CHECK(feedMotion(u, 8, eating, MOTION_STATE_WALKING, tu, NAN) > 0.9f);
+    CHECK(u.forearm() < 0.0f);
+  }
+
+  // V5.5: the heel-strike jolts (5 per second) on top of the steps no longer hide them
+  {
+    MotionClassifier w;
+    float tw = 0.0f;
+    auto walk = [&](float x) {
+      return 1.0f + 0.15f * std::sin(2 * pi * 1.8f * x) + 0.12f * std::sin(2 * pi * 5.4f * x) + motionNoise(0.03f);
+    };
+    CHECK(feedMotion(w, 8, walk, MOTION_STATE_WALKING, tw) > 0.9f);
   }
 
   // Walking, then stopping: still again within 3 s; a single 0.3 s pause is not stopping
@@ -1156,6 +1187,140 @@ static void testMotionClassifier() {
     MotionClassifier b;
     CHECK(b.update(std::nanf("")) == MOTION_STATE_STATIONARY);
     CHECK(b.update(-1.0f) == MOTION_STATE_STATIONARY);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// V5.5: the bench recording of 28 Nov 2026 (raw accelerometer, tests/data)
+// ---------------------------------------------------------------------------
+struct BenchBlock {
+  int id;
+  std::string kind;
+  std::vector<float> x, y, z;   // g
+};
+
+// Rows "id,kind,x_mg,y_mg,z_mg"; lines starting with # and the header are skipped
+static std::vector<BenchBlock> loadBench(const char* path) {
+  std::vector<BenchBlock> out;
+  std::ifstream in(path);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#' || !(line[0] >= '0' && line[0] <= '9')) continue;
+    std::vector<std::string> f;
+    size_t start = 0;
+    while (true) {
+      const size_t comma = line.find(',', start);
+      f.push_back(line.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+      if (comma == std::string::npos) break;
+      start = comma + 1;
+    }
+    if (f.size() < 5) continue;
+    const int id = std::atoi(f[0].c_str());
+    if (out.empty() || out.back().id != id) { BenchBlock b; b.id = id; b.kind = f[1]; out.push_back(b); }
+    out.back().x.push_back(std::atoi(f[2].c_str()) / 1000.0f);
+    out.back().y.push_back(std::atoi(f[3].c_str()) / 1000.0f);
+    out.back().z.push_back(std::atoi(f[4].c_str()) / 1000.0f);
+  }
+  return out;
+}
+
+static void testForearmRule() {
+  section("V5.5 forearm rule: still after the impact, the forearm must lie flat and have turned");
+  // x runs along the forearm: hanging = (-1, 0, 0), flat = (0, 0, -1), slanted 0.35 = 20 degrees
+  struct Case { const char* what; float bx, bz; float ax, az; bool fall; };
+  const Case cases[] = {
+    { "hanging, then flat (a fall)",                -1.0f, 0.0f,  0.0f, -1.0f, true },
+    { "flat, then hanging (arm dropped standing)",   0.0f, -1.0f, -1.0f, 0.0f, false },
+    { "nearly flat, then flat (arm onto a table)",  -0.5f, -0.87f, 0.0f, -1.0f, false },
+    { "hanging, then slanted (sitting down hard)",  -1.0f, 0.0f, -0.35f, -0.94f, false },
+    { "hanging, then 0.2 g slanted (a fall)",       -1.0f, 0.0f, -0.2f, -0.98f, true },
+  };
+  for (const Case& c : cases) {
+    FallDetector d;   // defaultFallConfig: V5.5
+    uint32_t t = 1000;
+    bool confirmed = false;
+    for (int i = 0; i < 75; i++, t += 20) confirmed = d.update(1.0f, t, c.bx, 0.0f, c.bz) || confirmed;
+    confirmed = d.update(0.3f, t, -0.3f, 0.0f, 0.0f) || confirmed; t += 20;          // one sample of free-fall
+    for (int i = 0; i < 2; i++, t += 20) confirmed = d.update(8.0f, t, 8.0f * c.ax, 0.0f, 8.0f * c.az) || confirmed;
+    for (int i = 0; i < 150; i++, t += 20) confirmed = d.update(1.01f, t, 1.01f * c.ax, 0.0f, 1.01f * c.az) || confirmed;
+    std::printf("  %-45s %s (forearm %.2f, turned %.0f deg)\n", c.what, confirmed ? "FALL" : "no alarm",
+                d.lastCheck().forearmLevel, d.lastCheck().turnDeg);
+    CHECK(confirmed == c.fall);
+    CHECK(d.lastCheck().outcome == (c.fall ? FALL_CHECK_CONFIRMED : FALL_CHECK_FOREARM));
+  }
+  {  // without the axes the rule is skipped (the old update), so a fall is not lost
+    FallDetector d;
+    uint32_t t = 1000;
+    bool confirmed = false;
+    for (int i = 0; i < 75; i++, t += 20) confirmed = d.update(1.0f, t) || confirmed;
+    confirmed = d.update(0.3f, t) || confirmed; t += 20;
+    for (int i = 0; i < 2; i++, t += 20) confirmed = d.update(8.0f, t) || confirmed;
+    for (int i = 0; i < 150; i++, t += 20) confirmed = d.update(1.01f, t) || confirmed;
+    CHECK(confirmed);
+    CHECK(d.lastCheck().forearmLevel < 0.0f);
+  }
+  {  // the thesis configuration does not apply the rule
+    FallDetector d(thesisFallConfig());
+    CHECK(!d.config().orientationRule);
+    CHECK(defaultFallConfig().orientationRule);
+    CHECK(nearly(defaultFallConfig().freefallG, 0.60f));
+    CHECK(defaultFallConfig().freefallMinMs == 20);
+  }
+}
+
+static void testBenchFalls() {
+  section("V5.5 bench recording 28 Nov 2026: 5 falls from kneeling, 19 arm drops / hard sits");
+  const std::vector<BenchBlock> blocks = loadBench("data/fall_bench_2026-11-28.csv");
+  CHECK(blocks.size() == 24);
+  int falls = 0, fallsFound = 0, others = 0, othersRaised = 0, fallsThesis = 0, othersThesis = 0;
+  for (const BenchBlock& b : blocks) {
+    FallDetector v55;
+    FallDetector thesis(thesisFallConfig());
+    bool a = false, th = false;
+    uint32_t t = 5000;
+    for (size_t i = 0; i < b.x.size(); i++, t += 20) {
+      const float g = std::sqrt(b.x[i] * b.x[i] + b.y[i] * b.y[i] + b.z[i] * b.z[i]);
+      a = v55.update(g, t, b.x[i], b.y[i], b.z[i]) || a;
+      th = thesis.update(g, t) || th;
+    }
+    const FallCheck& c = v55.lastCheck();
+    std::printf("  %2d %-18s V5.5 %-8s thesis %-8s | lowest %.2f g, impact %5.1f g, motion %.3f g, forearm %.2f, turned %3.0f deg\n",
+                b.id, b.kind.c_str(), a ? "FALL" : "-", th ? "FALL" : "-", c.lowestG, c.impactG, c.motionG,
+                c.forearmLevel, c.turnDeg);
+    if (b.kind == "FALL") { falls++; if (a) fallsFound++; if (th) fallsThesis++; }
+    else { others++; if (a) othersRaised++; if (th) othersThesis++; }
+  }
+  std::printf("  V5.5: %d of %d falls found, %d of %d others raised. Algorithm 3 as before: %d falls, %d others\n",
+              fallsFound, falls, othersRaised, others, fallsThesis, othersThesis);
+  CHECK(falls == 5);
+  CHECK(others == 19);
+  CHECK(fallsFound == falls);
+  CHECK(othersRaised == 0);
+  CHECK(fallsThesis == 0);      // the recording really shows the problem of the 150 ms free-fall
+  CHECK(othersThesis == 1);     // and the false alarm of the hard sit
+}
+
+static void testBenchMotion() {
+  section("V5.5 bench recording 28 Nov 2026: walking against seated movement");
+  const std::vector<BenchBlock> blocks = loadBench("data/motion_bench_2026-11-28.csv");
+  CHECK(blocks.size() == 9);
+  for (const BenchBlock& b : blocks) {
+    MotionClassifier m;
+    int counted = 0, walking = 0, still = 0;
+    for (size_t i = 0; i < b.x.size(); i++) {
+      const float g = std::sqrt(b.x[i] * b.x[i] + b.y[i] * b.y[i] + b.z[i] * b.z[i]);
+      const MotionState s = m.update(g, b.x[i]);
+      if (i < 150) continue;   // the first 3 s: the window fills and the state settles
+      counted++;
+      if (s == MOTION_STATE_WALKING) walking++;
+      if (s == MOTION_STATE_STATIONARY) still++;
+    }
+    const int walkPct = counted ? walking * 100 / counted : 0, stillPct = counted ? still * 100 / counted : 0;
+    std::printf("  %d %-5s walking %3d %%, still %3d %%\n", b.id, b.kind.c_str(), walkPct, stillPct);
+    if (b.kind == "WALK") CHECK(walkPct >= 85);
+    if (b.kind == "STILL") CHECK(stillPct >= 95);
+    if (b.kind == "MOVE") CHECK(walkPct <= 15);
   }
 }
 
@@ -1327,6 +1492,9 @@ int main() {
   testPulseRecordings();
   testPacketHeaderCopies();
   testMotionClassifier();
+  testForearmRule();
+  testBenchFalls();
+  testBenchMotion();
   testLidarDescriptors();
   testLidarSamples();
   testLidarStream();

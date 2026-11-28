@@ -12,6 +12,21 @@
  *                    |acceleration - 1 g| over stillDurationMs stays below stillnessG.
  *                    After a soft impact (peak below softImpactG) the wrist must be
  *                    clearly still: below softStillnessG.
+ *     4. Forearm   : (V5.5, orientationRule) while the wrist is still, the forearm lies
+ *                    flat (gravity on the sensor's x axis, which runs along the forearm,
+ *                    at most maxForearmLevel of 1 g) AND it turned at least minTurnDeg
+ *                    from where it was 1 s before the impact.
+ *
+ *   V5.5 (final fixes C1, bench recording of 28 Nov 2026, firmware/tests/data/
+ *   fall_bench_2026-11-28.csv): five falls from kneeling onto a mattress were below
+ *   0.5 g for only 20 to 80 ms, so the 150 ms free-fall of Algorithm 3 missed all five.
+ *   What separates them from arm drops is how the forearm ends up: after a fall it lies
+ *   flat (x 0.02 to 0.13 g) and turned 61 to 78 degrees; an arm dropped while standing
+ *   ends hanging (x 0.93 to 0.98 g), one dropped onto a table was already nearly flat
+ *   (turned 25 to 43 degrees), and sitting down hard leaves it slanted (x 0.33 to 0.38 g).
+ *   So the free-fall needs one sample below 0.6 g, and the forearm decides.
+ *   defaultFallConfig() is V5.5 (the wristband); thesisFallConfig() is Algorithm 3 as
+ *   written in Chapter 4, kept for the tests of the state machine itself.
  *
  *   Feed one sample per call to update(). Time is passed in, never read here.
  *
@@ -39,6 +54,9 @@ struct FallConfig {
   uint32_t settleMs;         // time after the impact that is not counted as movement
   uint32_t stillDurationMs;  // length of the stillness observation window that follows
   uint32_t alertHoldMs;      // how long a confirmed fall stays flagged
+  bool orientationRule;      // V5.5: phase 4, the forearm must lie flat and have turned
+  float maxForearmLevel;     // g of gravity along the forearm (x) allowed while lying: 0.25 = within 14 degrees of flat
+  float minTurnDeg;          // the forearm's direction must change at least this much
 };
 
 // Thesis values (Chapter 4, Section 4.2.2 and Algorithm 3). settleMs comes from the
@@ -51,7 +69,7 @@ struct FallConfig {
 // Every deliberate arm drop below 4 g was followed by 0.02 to 0.03 g
 // (firmware/tests/data/fall_values.csv). A hard impact keeps the 0.20 g limit, so
 // a patient who falls hard and still moves a little raises the alarm.
-inline FallConfig defaultFallConfig() {
+inline FallConfig thesisFallConfig() {
   FallConfig c;
   c.freefallG = 0.50f;
   c.impactG = 2.50f;
@@ -63,6 +81,20 @@ inline FallConfig defaultFallConfig() {
   c.settleMs = 500;
   c.stillDurationMs = 2000;
   c.alertHoldMs = 45000;
+  c.orientationRule = false;
+  c.maxForearmLevel = 0.25f;
+  c.minTurnDeg = 50.0f;
+  return c;
+}
+
+// KEY LOGIC (V5.5): what the wristband runs. Falls from kneeling or from a bed are short,
+// so the free-fall is one sample below 0.6 g; the forearm rule (phase 4) rejects arm
+// drops, table knocks and sitting down hard instead (see the comment at the top).
+inline FallConfig defaultFallConfig() {
+  FallConfig c = thesisFallConfig();
+  c.freefallG = 0.60f;
+  c.freefallMinMs = 20;
+  c.orientationRule = true;
   return c;
 }
 
@@ -80,8 +112,10 @@ enum FallCheckOutcome {
   FALL_CHECK_CONFIRMED = 1,       // free-fall, impact, then still: a fall
   FALL_CHECK_MOVING = 2,          // free-fall and impact, then more movement than the limit
   FALL_CHECK_NO_IMPACT = 3,       // free-fall long enough, but no impact within impactMaxMs
-  FALL_CHECK_FREEFALL_SHORT = 4   // a dip below 0.80 g that stayed below freefallG too briefly (or never),
+  FALL_CHECK_FREEFALL_SHORT = 4,  // a dip below 0.80 g that stayed below freefallG too briefly (or never),
                                   // followed by an impact or below freefallG for at least 60 ms
+  FALL_CHECK_FOREARM = 5          // V5.5: free-fall, impact and still, but the forearm is not lying flat
+                                  // or did not turn (arm dropped while standing, onto a table, sitting down)
 };
 
 struct FallCheck {
@@ -93,6 +127,8 @@ struct FallCheck {
   float motionG;          // mean post-impact motion (CONFIRMED, MOVING)
   float limitG;           // the stillness limit that applied (CONFIRMED, MOVING)
   uint32_t largestGapMs;  // largest time between two samples during the check (50 Hz: 20 ms)
+  float forearmLevel;     // V5.5: gravity along the forearm while still (g of 1 g; -1 when not known)
+  float turnDeg;          // V5.5: how far the forearm turned (degrees; -1 when not known)
 };
 
 class FallDetector {
@@ -119,7 +155,12 @@ class FallDetector {
   // down fast, clapping or dropping the arm does not raise an alarm.
   // Feeds one acceleration sample (total magnitude in g) taken at nowMs.
   // Returns true exactly once per fall: on the sample that confirms it.
-  bool update(float smv, uint32_t nowMs) {
+  bool update(float smv, uint32_t nowMs) { return update(smv, nowMs, NAN, NAN, NAN); }
+
+  // V5.5: the same with the three axes (g). Without them (NaN) the forearm is not known
+  // and phase 4 is skipped; the wristband always passes them.
+  bool update(float smv, uint32_t nowMs, float ax, float ay, float az) {
+    trackOrientation(ax, ay, az);
     const uint32_t gapMs = noteSample(nowMs);  // diagnostics only
     if (phase == FALL_PHASE_CONFIRMED) {
       service(nowMs);
@@ -177,9 +218,11 @@ class FallDetector {
         if ((uint32_t)(nowMs - impactMs) < cfg.settleMs) break;
         stillnessSum += fabsf(smv - 1.0f);
         stillnessSamples++;
+        if (axesValid(ax, ay, az)) { lyingX += ax; lyingY += ay; lyingZ += az; lyingSamples++; }
         if ((uint32_t)(nowMs - impactMs) >= cfg.settleMs + cfg.stillDurationMs) {
           const float meanMotion = stillnessSamples > 0 ? stillnessSum / (float)stillnessSamples : 0.0f;
-          if (meanMotion < stillnessLimit(runPeakImpactG)) {
+          measureForearm();
+          if (meanMotion < stillnessLimit(runPeakImpactG) && !forearmRejects()) {
             phase = FALL_PHASE_CONFIRMED;
             confirmedMs = nowMs;
             counter++;
@@ -190,9 +233,9 @@ class FallDetector {
                    stillnessLimit(runPeakImpactG), checkGapMs);
             return true;
           }
-          phase = FALL_PHASE_MONITORING;  // the person is moving: not incapacitated
-          record(FALL_CHECK_MOVING, nowMs, freefallMs, runMinFreefallG, runPeakImpactG, meanMotion,
-                 stillnessLimit(runPeakImpactG), checkGapMs);
+          phase = FALL_PHASE_MONITORING;  // moving (not incapacitated), or the forearm is not lying flat
+          record(meanMotion < stillnessLimit(runPeakImpactG) ? FALL_CHECK_FOREARM : FALL_CHECK_MOVING, nowMs,
+                 freefallMs, runMinFreefallG, runPeakImpactG, meanMotion, stillnessLimit(runPeakImpactG), checkGapMs);
         }
         break;
 
@@ -230,6 +273,8 @@ class FallDetector {
   float peakImpactG() const { return lastPeakImpactG; }
   float minFreefallG() const { return lastMinFreefallG; }
   float stillnessG() const { return lastStillnessG; }
+  float forearmLevel() const { return check.forearmLevel; }   // of the most recent check
+  float forearmTurnDeg() const { return check.turnDeg; }
 
   const FallConfig& config() const { return cfg; }
 
@@ -254,6 +299,18 @@ class FallDetector {
     runPeakImpactG = 0.0f;
     stillnessSum = 0.0f;
     stillnessSamples = 0;
+    // V5.5 forearm
+    emaValid = false;
+    emaX = emaY = emaZ = 0.0f;
+    snapCount = 0;
+    snapHead = 0;
+    sinceSnap = 0;
+    beforeKnown = false;
+    beforeX = beforeY = beforeZ = 0.0f;
+    lyingX = lyingY = lyingZ = 0.0f;
+    lyingSamples = 0;
+    runForearm = -1.0f;
+    runTurn = -1.0f;
     // Diagnostics
     haveSample = false;
     lastSampleMs = 0;
@@ -292,6 +349,9 @@ class FallDetector {
     check.motionG = motionG;
     check.limitG = limitG;
     check.largestGapMs = gapMs;
+    const bool measured = outcome == FALL_CHECK_CONFIRMED || outcome == FALL_CHECK_MOVING || outcome == FALL_CHECK_FOREARM;
+    check.forearmLevel = measured ? runForearm : -1.0f;
+    check.turnDeg = measured ? runTurn : -1.0f;
     checks++;
   }
 
@@ -355,7 +415,61 @@ class FallDetector {
       runPeakImpactG = smv;
       stillnessSum = 0.0f;
       stillnessSamples = 0;
+      // V5.5: where the forearm pointed 1 s before the impact (the oldest snapshot, 1.0 s)
+      beforeKnown = snapCount >= SNAPSHOTS;
+      if (beforeKnown) {
+        const int oldest = snapHead;  // the ring is full: the next slot to write is the oldest
+        beforeX = snapX[oldest]; beforeY = snapY[oldest]; beforeZ = snapZ[oldest];
+      }
+      lyingX = lyingY = lyingZ = 0.0f;
+      lyingSamples = 0;
+      runForearm = -1.0f;
+      runTurn = -1.0f;
     }
+  }
+
+  // ---- V5.5: the forearm (phase 4) ----
+  static const int SNAPSHOTS = 10;      // one every 100 ms: the last 1.0 s
+  static bool axesValid(float ax, float ay, float az) {
+    return ax == ax && ay == ay && az == az && fabsf(ax) < 64.0f && fabsf(ay) < 64.0f && fabsf(az) < 64.0f;
+  }
+  // A slow average of the three axes (gravity, 0.4 s), with a snapshot every 5 samples
+  void trackOrientation(float ax, float ay, float az) {
+    if (!axesValid(ax, ay, az)) { emaValid = false; snapCount = 0; sinceSnap = 0; return; }
+    if (!emaValid) { emaX = ax; emaY = ay; emaZ = az; emaValid = true; }
+    emaX += (ax - emaX) * 0.05f;
+    emaY += (ay - emaY) * 0.05f;
+    emaZ += (az - emaZ) * 0.05f;
+    if (++sinceSnap >= 5) {
+      sinceSnap = 0;
+      snapX[snapHead] = emaX; snapY[snapHead] = emaY; snapZ[snapHead] = emaZ;
+      snapHead = (snapHead + 1) % SNAPSHOTS;
+      if (snapCount < SNAPSHOTS) snapCount++;
+    }
+  }
+  // While lying still: how much gravity runs along the forearm, and how far it turned
+  void measureForearm() {
+    runForearm = -1.0f;
+    runTurn = -1.0f;
+    if (lyingSamples == 0) return;
+    const float x = lyingX / lyingSamples, y = lyingY / lyingSamples, z = lyingZ / lyingSamples;
+    const float n = sqrtf(x * x + y * y + z * z);
+    if (n < 0.5f) return;
+    runForearm = fabsf(x) / n;
+    if (!beforeKnown) return;
+    const float nb = sqrtf(beforeX * beforeX + beforeY * beforeY + beforeZ * beforeZ);
+    if (nb < 0.5f) return;
+    float c = (x * beforeX + y * beforeY + z * beforeZ) / (n * nb);
+    if (c > 1.0f) c = 1.0f;
+    if (c < -1.0f) c = -1.0f;
+    runTurn = acosf(c) * 57.2957795f;
+  }
+  // True when phase 4 applies and says "not a fall". Unknown values never reject.
+  bool forearmRejects() const {
+    if (!cfg.orientationRule) return false;
+    if (runForearm >= 0.0f && runForearm > cfg.maxForearmLevel) return true;
+    if (runTurn >= 0.0f && runTurn < cfg.minTurnDeg) return true;
+    return false;
   }
 
   FallConfig cfg;
@@ -372,6 +486,16 @@ class FallDetector {
   float lastPeakImpactG;
   float lastMinFreefallG;
   float lastStillnessG;
+  // V5.5 forearm
+  bool emaValid;
+  float emaX, emaY, emaZ;
+  float snapX[SNAPSHOTS], snapY[SNAPSHOTS], snapZ[SNAPSHOTS];
+  int snapCount, snapHead, sinceSnap;
+  bool beforeKnown;
+  float beforeX, beforeY, beforeZ;
+  float lyingX, lyingY, lyingZ;
+  uint32_t lyingSamples;
+  float runForearm, runTurn;
   // Diagnostics
   uint16_t checks;
   FallCheck check;
@@ -397,11 +521,11 @@ class FallDetector {
 // detector. Runs on the wristband at boot and on the PC in the test program.
 // -----------------------------------------------------------------------------
 struct FallSelfTestResult {
-  bool fallDetected;      // free-fall + impact + stillness must confirm a fall
+  bool fallDetected;      // free-fall + impact + stillness, forearm then flat: a fall
   bool softFallDetected;  // a soft impact followed by lying still must too
-  bool shortDipIgnored;   // a dip shorter than freefallMinMs must not
+  bool shortDipIgnored;   // a dip that never goes below freefallG must not
   bool movementIgnored;   // free-fall + impact followed by movement must not
-  bool armDropIgnored;    // soft impact, then standing with small hand movements, must not
+  bool armDropIgnored;    // V5.5: arm dropped while standing, still, forearm hanging: must not
   bool passed() const {
     return fallDetected && softFallDetected && shortDipIgnored && movementIgnored && armDropIgnored;
   }
@@ -409,33 +533,29 @@ struct FallSelfTestResult {
 
 namespace shiro_selftest {
 
-// Feeds `durationMs` of a constant value at 50 Hz; returns true if a fall was confirmed.
-inline bool feed(FallDetector& d, uint32_t& t, float g, uint32_t durationMs) {
+// Where gravity points on the sensor: the forearm hanging (x along the forearm), or flat
+struct Pose { float x, y, z; };
+inline Pose hanging() { Pose p = { -1.0f, 0.0f, 0.0f }; return p; }
+inline Pose flat() { Pose p = { 0.0f, 0.0f, -1.0f }; return p; }
+
+// Feeds `durationMs` of a constant value at 50 Hz, the axes pointing as `pose`;
+// returns true if a fall was confirmed.
+inline bool feed(FallDetector& d, uint32_t& t, float g, uint32_t durationMs, Pose pose = hanging()) {
   bool confirmed = false;
   for (uint32_t elapsed = 0; elapsed < durationMs; elapsed += 20) {
-    if (d.update(g, t)) confirmed = true;
+    if (d.update(g, t, pose.x * g, pose.y * g, pose.z * g)) confirmed = true;
     t += 20;
   }
   return confirmed;
 }
 
-// Feeds `durationMs` of movement: acceleration alternating between 0.6 g and 1.6 g.
-inline bool feedMovement(FallDetector& d, uint32_t& t, uint32_t durationMs) {
+// Feeds `durationMs` alternating between two values (movement), the axes pointing as `pose`.
+inline bool feedAlternating(FallDetector& d, uint32_t& t, float a, float b, uint32_t durationMs, Pose pose) {
   bool confirmed = false;
   uint32_t n = 0;
   for (uint32_t elapsed = 0; elapsed < durationMs; elapsed += 20, n++) {
-    if (d.update((n % 2 == 0) ? 0.6f : 1.6f, t)) confirmed = true;
-    t += 20;
-  }
-  return confirmed;
-}
-
-// Feeds `durationMs` of small movement: alternating 0.88 g and 1.12 g (mean motion 0.12 g).
-inline bool feedSmallMovement(FallDetector& d, uint32_t& t, uint32_t durationMs) {
-  bool confirmed = false;
-  uint32_t n = 0;
-  for (uint32_t elapsed = 0; elapsed < durationMs; elapsed += 20, n++) {
-    if (d.update((n % 2 == 0) ? 0.88f : 1.12f, t)) confirmed = true;
+    const float g = (n % 2 == 0) ? a : b;
+    if (d.update(g, t, pose.x * g, pose.y * g, pose.z * g)) confirmed = true;
     t += 20;
   }
   return confirmed;
@@ -447,49 +567,49 @@ inline FallSelfTestResult runFallSelfTest() {
   using namespace shiro_selftest;
   FallSelfTestResult r;
 
-  {  // 1. A fall: rest, 300 ms free-fall, impact, lying still
+  {  // 1. A fall: arm hanging, a short free-fall (60 ms, as from kneeling), impact, lying flat
     FallDetector d;
     uint32_t t = 1000;
-    bool c = feed(d, t, 1.0f, 1000);
-    c = feed(d, t, 0.15f, 300) || c;
-    c = feed(d, t, 4.0f, 40) || c;
-    c = feed(d, t, 1.02f, 3000) || c;
-    r.fallDetected = c && d.emergency() && d.peakImpactG() > 3.9f && d.minFreefallG() < 0.2f;
+    bool c = feed(d, t, 1.0f, 1500);
+    c = feed(d, t, 0.30f, 60) || c;
+    c = feed(d, t, 8.0f, 40, flat()) || c;
+    c = feed(d, t, 1.02f, 3000, flat()) || c;
+    r.fallDetected = c && d.emergency() && d.peakImpactG() > 7.9f && d.minFreefallG() < 0.35f;
   }
-  {  // 2. A 60 ms dip followed by a knock: too short to be a fall
+  {  // 2. A dip that stays above 0.6 g, then a knock and lying flat: no free-fall
     FallDetector d;
     uint32_t t = 1000;
-    bool c = feed(d, t, 1.0f, 1000);
-    c = feed(d, t, 0.2f, 60) || c;
-    c = feed(d, t, 4.0f, 40) || c;
-    c = feed(d, t, 1.0f, 3000) || c;
+    bool c = feed(d, t, 1.0f, 1500);
+    c = feed(d, t, 0.70f, 300) || c;
+    c = feed(d, t, 4.0f, 40, flat()) || c;
+    c = feed(d, t, 1.0f, 3000, flat()) || c;
     r.shortDipIgnored = !c && !d.emergency();
   }
   {  // 3. Free-fall and impact, then the person keeps moving: not incapacitated
     FallDetector d;
     uint32_t t = 1000;
-    bool c = feed(d, t, 1.0f, 1000);
+    bool c = feed(d, t, 1.0f, 1500);
     c = feed(d, t, 0.15f, 300) || c;
-    c = feed(d, t, 4.0f, 40) || c;
-    c = feedMovement(d, t, 3000) || c;
+    c = feed(d, t, 4.0f, 40, flat()) || c;
+    c = feedAlternating(d, t, 0.6f, 1.6f, 3000, flat()) || c;
     r.movementIgnored = !c && !d.emergency();
   }
-  {  // 4. A soft fall: 3 g impact, then lying still
+  {  // 4. A soft fall: 3 g impact, then lying flat and still
     FallDetector d;
     uint32_t t = 1000;
-    bool c = feed(d, t, 1.0f, 1000);
+    bool c = feed(d, t, 1.0f, 1500);
     c = feed(d, t, 0.25f, 250) || c;
-    c = feed(d, t, 3.0f, 40) || c;
-    c = feed(d, t, 1.02f, 3000) || c;
+    c = feed(d, t, 3.0f, 40, flat()) || c;
+    c = feed(d, t, 1.02f, 3000, flat()) || c;
     r.softFallDetected = c && d.emergency();
   }
-  {  // 5. Standing: the arm drops against the leg (3 g), then small hand movements
+  {  // 5. Standing: the raised arm drops against the leg (15 g), then hangs still
     FallDetector d;
     uint32_t t = 1000;
-    bool c = feed(d, t, 1.0f, 1000);
-    c = feed(d, t, 0.25f, 250) || c;
-    c = feed(d, t, 3.0f, 40) || c;
-    c = feedSmallMovement(d, t, 3000) || c;
+    bool c = feed(d, t, 1.0f, 1500, flat());
+    c = feed(d, t, 0.50f, 40, flat()) || c;
+    c = feed(d, t, 15.0f, 40) || c;
+    c = feed(d, t, 1.02f, 3000) || c;
     r.armDropIgnored = !c && !d.emergency();
   }
   return r;

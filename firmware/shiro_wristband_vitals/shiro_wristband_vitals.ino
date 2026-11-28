@@ -1,6 +1,6 @@
 /*
  * =========================================================================================
- *   SHIRO Wristband Tag - Physiological & Kinematic Telemetry Node (V5.4 - Protocol 2)
+ *   SHIRO Wristband Tag - Physiological & Kinematic Telemetry Node (V5.5 - Protocol 2)
  *   Hardware: Seeed Studio XIAO ESP32-C6
  *   Sensors:  HW-605 (MAX30102 PPG) + MPU-6050 (6-DOF IMU) via I2C (SDA: D4, SCL: D5)
  *   Battery:  100k/100k Divider on BAT+ to D0
@@ -18,12 +18,17 @@
  *   ("ACTIVE:<seconds>", 30-600) and can be stopped ("PASSIVE"); every [FALL CHECK] line
  *   and a [MOTION] line once a second give the direction of gravity on the sensor's axes
  *   (for the forearm-orientation rule).
+ *   V5.5 (final fixes C1 and F-3, from the bench recording of 28 Nov 2026): a fall needs
+ *   only one sample below 0.6 g before the impact (falls from kneeling were below 0.5 g
+ *   for 20-80 ms), and the forearm must then lie flat and have turned at least 50 degrees
+ *   (fall_detector.h, phase 4); walking also needs the forearm hanging, and the step
+ *   rhythm is the strongest repeat at 0.36-1.3 s (motion_classifier.h).
  *
  *   Files in this sketch folder:
  *     fall_detector.h  - fall state machine, its fall-check report and its self-test
  *     shiro_packet.h   - telemetry packet (identical copy in shiro_anchor_node)
  *     vitals_filter.h  - accepted vitals range and beat smoothing
- *     motion_classifier.h - motion state from the step rhythm (V5.4)
+ *     motion_classifier.h - motion state from the step rhythm and the forearm (V5.4, V5.5)
  *   The wristband and ALL anchors must run the same protocol version: flash them together.
  * =========================================================================================
  */
@@ -81,6 +86,11 @@ bool imuFifo = false;
 const int IMU_BATCH_MAX = 40;          // read at most 0.8 s of samples per pass
 unsigned long lastImuSampleMs = 0;     // time given to the newest sample (20 ms apart)
 uint16_t imuFifoOverflows = 0;
+// Bench build: 1 prints every accelerometer sample as a [RAW] line (for tuning on a computer;
+// used for the recording of 28 Nov 2026). Off in the normal firmware.
+#ifndef BENCH_RAW_LOG
+#define BENCH_RAW_LOG 0
+#endif
 // The default +/-2 g range clips each axis at 2 g, so a 2.5 g impact could not
 // be measured at all. In the bench tests of 14 Nov 2026 the +/-8 g range still
 // clipped: most recorded impacts sat on its ceiling values (8.0, 11.3, 13.9 g).
@@ -593,9 +603,15 @@ void reportFallChecks() {
     const char* mode = vitalsMode == MODE_ACTIVE_STREAM ? "1Hz ACTIVE" : (vitalsMode == MODE_PASSIVE_BURST ? "3m BURST" : "3m SLEEP");
     switch (c.outcome) {
       case FALL_CHECK_CONFIRMED:
-        Serial.printf("[FALL CHECK] FALL | free-fall %lu ms (needs %lu), lowest %.2f g | impact %.2f g (needs %.2f) | motion after %.2f g (limit %.2f) | largest sample gap %lu ms | %s\n",
+        Serial.printf("[FALL CHECK] FALL | free-fall %lu ms (needs %lu), lowest %.2f g | impact %.2f g (needs %.2f) | motion after %.2f g (limit %.2f) | forearm %.2f g (limit %.2f), turned %.0f deg (needs %.0f) | largest sample gap %lu ms | %s\n",
                       (unsigned long)c.freefallMs, (unsigned long)k.freefallMinMs, c.lowestG, c.impactG, k.impactG,
-                      c.motionG, c.limitG, (unsigned long)c.largestGapMs, mode);
+                      c.motionG, c.limitG, c.forearmLevel, k.maxForearmLevel, c.turnDeg, k.minTurnDeg,
+                      (unsigned long)c.largestGapMs, mode);
+        break;
+      case FALL_CHECK_FOREARM:
+        // V5.5: still after an impact, but the forearm hangs, is slanted or did not turn
+        Serial.printf("[FALL CHECK] no alarm: FOREARM NOT LYING FLAT | impact %.2f g, lowest %.2f g before it | motion after %.2f g | forearm %.2f g (limit %.2f), turned %.0f deg (needs %.0f) | %s\n",
+                      c.impactG, c.lowestG, c.motionG, c.forearmLevel, k.maxForearmLevel, c.turnDeg, k.minTurnDeg, mode);
         break;
       case FALL_CHECK_MOVING:
         Serial.printf("[FALL CHECK] no alarm: MOVING after the impact | free-fall %lu ms, lowest %.2f g | impact %.2f g | motion after %.2f g, limit %.2f%s | largest sample gap %lu ms | %s\n",
@@ -634,7 +650,7 @@ void setup() {
   delay(1500);
 
   Serial.println("\n==========================================================");
-  Serial.println("  SHIRO Wristband Tag - Adaptive Telemetry (V5.3 - Protocol 2)");
+  Serial.println("  SHIRO Wristband Tag - Adaptive Telemetry (V5.5 - Protocol 2)");
   Serial.println("  Hardware: Seeed Studio XIAO ESP32-C6");
   Serial.println("==========================================================");
 
@@ -657,7 +673,7 @@ void setup() {
 
   // 3. Self-test of the fall state machine with built-in traces (no sensor involved)
   FallSelfTestResult selfTest = runFallSelfTest();
-  Serial.printf("[SELF-TEST] Fall detector: %s (fall: %s, soft fall: %s, short dip: %s, movement: %s, arm drop while standing: %s)\n",
+  Serial.printf("[SELF-TEST] Fall detector: %s (fall: %s, soft fall: %s, no free-fall: %s, movement: %s, arm drop while standing: %s)\n",
                 selfTest.passed() ? "PASS" : "FAIL",
                 selfTest.fallDetected ? "detected" : "MISSED",
                 selfTest.softFallDetected ? "detected" : "MISSED",
@@ -769,6 +785,19 @@ void loop() {
       if ((long)(now - lastImuSampleMs) > 200 + 20L * batchCount || (long)(lastImuSampleMs - now) > 200) {
         lastImuSampleMs = now - 20UL * batchCount;
       }
+#if BENCH_RAW_LOG
+      // Bench build only: every sample in milli-g (x,y,z) so the motion and fall rules can be
+      // tuned on a computer from real walks and falls
+      if (batchCount > 0) {
+        static char rawLine[24 + IMU_BATCH_MAX * 20];
+        int pos = snprintf(rawLine, sizeof(rawLine), "[RAW] %lu", now);
+        for (int i = 0; i < batchCount && pos < (int)sizeof(rawLine) - 20; i++) {
+          pos += snprintf(rawLine + pos, sizeof(rawLine) - pos, " %d,%d,%d",
+                          (int)(batch[i].ax * 1000.0f), (int)(batch[i].ay * 1000.0f), (int)(batch[i].az * 1000.0f));
+        }
+        Serial.println(rawLine);
+      }
+#endif
       for (int i = 0; i < batchCount; i++) {
         const ImuSample& s = batch[i];
         const unsigned long t = imuFifo ? (lastImuSampleMs += 20) : now;
@@ -778,8 +807,8 @@ void loop() {
           gravY += (s.ay - gravY) * 0.05f;
           gravZ += (s.az - gravZ) * 0.05f;
         }
-        motionClassifier.update(s.g);
-        if (fallDetector.update(s.g, t)) {
+        motionClassifier.update(s.g, imuFifo ? s.ax : NAN);   // V5.5: the forearm axis too
+        if (imuFifo ? fallDetector.update(s.g, t, s.ax, s.ay, s.az) : fallDetector.update(s.g, t)) {
           activeModeEndTime = now + ACTIVE_STREAM_TIMEOUT; // Automatically engage 1 Hz streaming on emergency
           Serial.printf("\n[ALERT] *** ON-CHIP KINEMATIC FALL CONFIRMED! #%u | free-fall min %.2fg | impact %.2fg | post-impact motion %.2fg ***\n",
                         (unsigned)fallDetector.eventCounter(), fallDetector.minFreefallG(),
