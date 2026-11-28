@@ -51,6 +51,37 @@ namespace ShiroMR
         public bool IsRightHandOpen { get; private set; } = true;
         private float _shapeChangeSince = -1f;
 
+        /// <summary>
+        /// Final fixes: the thumb and index finger of a hand are pinched together, and where
+        /// (between the two fingertips, world). Only with real finger joints. The ward panel's
+        /// grab bar is held this way.
+        /// </summary>
+        public bool IsLeftPinching { get; private set; }
+        public bool IsRightPinching { get; private set; }
+        public Vector3 LeftPinchPoint { get; private set; }
+        public Vector3 RightPinchPoint { get; private set; }
+
+        private void UpdatePinch(bool left)
+        {
+            bool tracked = left ? IsLeftHandTracked : IsRightHandTracked;
+            OVRPlugin.HandState s = left ? _leftHandState : _rightHandState;
+            bool real = tracked && s.BonePositions != null && s.BonePositions.Length == TotalBones && s.BonePositions[10].x != 0;
+            bool was = left ? IsLeftPinching : IsRightPinching;
+            bool now = false;
+            Vector3 point = Vector3.zero;
+            if (real)
+            {
+                Vector3[] j = left ? _leftJointWorld : _rightJointWorld;
+                point = (j[5] + j[10]) * 0.5f;   // thumb tip, index tip (OpenXR joints)
+                float strength = s.PinchStrength != null && s.PinchStrength.Length > 1 ? s.PinchStrength[1] : 0f;
+                bool flag = (s.Pinches & OVRPlugin.HandFingerPinch.Index) != 0;
+                // Starts firmly, ends only when clearly let go: a held pinch does not flicker
+                now = was ? flag || strength > 0.35f : flag || strength > 0.7f;
+            }
+            if (left) { IsLeftPinching = now; if (real) LeftPinchPoint = point; }
+            else { IsRightPinching = now; if (real) RightPinchPoint = point; }
+        }
+
         private void UpdateRightHandShape(bool realJoints)
         {
             if (!realJoints) { IsRightHandOpen = true; _shapeChangeSince = -1f; return; }
@@ -310,6 +341,8 @@ namespace ShiroMR
 
             UpdateLeftHandTracking();
             UpdateRightHandTracking();
+            UpdatePinch(true);
+            UpdatePinch(false);
             ApplyVisibilityRules();
             UpdateTouchReticleCursors();
         }

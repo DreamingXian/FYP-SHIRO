@@ -4,7 +4,11 @@
 // Opens with Meta's menu gesture (left palm toward you, pinch), Y or B, or the
 // wrist chip. It appears in front of the clinician within easy reach of a
 // fingertip (0.45 m, drawn at 0.8 so it keeps its size to the eye) and glides
-// back in front when they turn away ("Pin here" leaves it where it is). It
+// back in front when they turn away ("Pin here" leaves it where it is). A bar
+// under its bottom edge moves it: pinch the bar (thumb and index finger on it,
+// or the ray's pinch from afar) and hold, and the panel is pinned in the room
+// and goes with the hand; let go and it stays there ("Follow me" brings it back
+// in front). It
 // steps aside while an alert card is shown. It replaces the hand slate of
 // version 1 for everyday use:
 //   Patients - the ward's patients with a wristband: name, bed, heart rate in
@@ -71,6 +75,18 @@ namespace ShiroMR.UI
         private Image _statusDot;
         private ShiroButton _pinBtn;
         private readonly ShiroButton[] _tabs = new ShiroButton[3];
+
+        // Final fixes: the grab bar under the panel (mm as drawn) and moving the panel with it
+        private const float GrabW = 150f, GrabHitH = 30f, GrabLineW = 96f, GrabLineH = 7f, GrabGap = 6f;
+        private const float GrabReach = 0.025f;   // m around the bar where a real pinch takes it
+        private const float PinnedMaxAway = 4f;   // m: a pinned panel farther than this comes in front when opened
+        private enum Drag { None, Ray, LeftHand, RightHand }
+        private Drag _drag = Drag.None;
+        private ShiroButton _grab;
+        private Image _grabLine;
+        private Vector3 _grabLocal;               // the point held, in the panel's own coordinates
+        private float _grabRayDistance;           // ray: how far along the ray the bar was taken
+        private bool _wasLeftPinch, _wasRightPinch;
         private readonly GameObject[] _pages = new GameObject[3];
 
         // Patients
@@ -163,7 +179,9 @@ namespace ShiroMR.UI
         public void Open()
         {
             _open = true;
-            _placed = false;
+            // A pinned panel opens where it was pinned (unless that is far away now)
+            _placed = _pinned && _placed && _head != null && _canvas != null &&
+                      (_canvas.transform.position - _head.position).magnitude <= PinnedMaxAway;
             _refreshIn = 0f;
             UpdateVisible();
         }
@@ -223,9 +241,93 @@ namespace ShiroMR.UI
 
         private void TogglePin()
         {
-            _pinned = !_pinned;
+            SetPinned(!_pinned);
+        }
+
+        private void SetPinned(bool on)
+        {
+            _pinned = on;
             _following = false;
             _pinBtn.SetText(_pinned ? "Follow me" : "Pin here");
+            // Following again: back to its own size, in front of the clinician
+            if (!_pinned && _canvas != null) _canvas.transform.localScale = Vector3.one * 0.001f * PanelScale;
+        }
+
+        // ----- The grab bar (final fixes): pinch it and hold to move the panel; it stays where let go -----
+
+        // KEY LOGIC: a pinch that starts on the bar takes the panel, a real pinch (thumb and
+        // index finger meeting on the bar, either hand) or the ray's pinch (the bar under the
+        // ray). While held, the point taken stays under the pinch: the panel is pinned in the
+        // room and follows the hand, always turned toward the clinician, and keeps its size to
+        // the eye however far it is put. Let go: it stays there until "Follow me".
+        private void UpdateDrag()
+        {
+            var hands = ShiroHandVisualizer.Instance;
+            var pointer = ShiroVRPointer.Instance;
+            bool lp = hands != null && hands.IsLeftPinching;
+            bool rp = hands != null && hands.IsRightPinching;
+            Transform t = _canvas.transform;
+
+            if (_drag == Drag.None)
+            {
+                if (rp && !_wasRightPinch && OnGrabBar(hands.RightPinchPoint, GrabReach)) BeginDrag(Drag.RightHand, hands.RightPinchPoint);
+                else if (lp && !_wasLeftPinch && OnGrabBar(hands.LeftPinchPoint, GrabReach)) BeginDrag(Drag.LeftHand, hands.LeftPinchPoint);
+                else if (pointer != null && pointer.wasTriggerPressedThisFrame && pointer.currentHoveredButton != null &&
+                         pointer.currentHoveredButton == _grab.UiButton)
+                {
+                    _grabRayDistance = Mathf.Max(0.15f, Vector3.Distance(pointer.PointerOrigin, pointer.currentHitPoint));
+                    BeginDrag(Drag.Ray, pointer.currentHitPoint);
+                }
+            }
+            else
+            {
+                bool held = _drag == Drag.Ray ? pointer != null && pointer.isTriggerDown
+                          : _drag == Drag.RightHand ? rp : lp;
+                if (!held)
+                {
+                    _drag = Drag.None;
+                }
+                else
+                {
+                    Vector3 at = _drag == Drag.Ray ? pointer.PointerOrigin + pointer.PointerForward * _grabRayDistance
+                               : _drag == Drag.RightHand ? hands.RightPinchPoint : hands.LeftPinchPoint;
+                    Vector3 look = t.position - _head.position;
+                    if (look.sqrMagnitude > 0.0001f) t.rotation = Quaternion.LookRotation(look, Vector3.up);
+                    // The same size to the eye: drawn at PanelScale within reach, larger farther away
+                    float want = Mathf.Sqrt(Distance * Distance + Below * Below);
+                    float k = Mathf.Clamp(look.magnitude / want, 1f, 6f);
+                    t.localScale = Vector3.one * 0.001f * PanelScale * k;
+                    t.position = at - t.TransformVector(_grabLocal);
+                }
+            }
+            _wasLeftPinch = lp;
+            _wasRightPinch = rp;
+
+            // The bar lights up when it is pointed at, a hand is close to it, or it is held
+            bool near = _drag != Drag.None || _grab.IsHovered ||
+                        (hands != null && ((hands.IsRightHandTracked && OnGrabBar(hands.RightPinchPoint, 0.05f)) ||
+                                           (hands.IsLeftHandTracked && OnGrabBar(hands.LeftPinchPoint, 0.05f))));
+            _grabLine.color = near ? ShiroTheme.Primary : ShiroTheme.TextDim;
+        }
+
+        private void BeginDrag(Drag how, Vector3 at)
+        {
+            _drag = how;
+            _grabLocal = _canvas.transform.InverseTransformPoint(at);
+            _placed = true;
+            if (!_pinned) SetPinned(true);
+        }
+
+        /// <summary>The point is on the grab bar: over it (with a margin, m) and close to its surface.</summary>
+        private bool OnGrabBar(Vector3 p, float margin)
+        {
+            if (_grab == null || !_grab.isActiveAndEnabled || p == Vector3.zero) return false;
+            var rt = _grab.transform as RectTransform;
+            Vector3 local = rt.InverseTransformPoint(p);
+            float m = margin / Mathf.Max(1e-6f, rt.lossyScale.x);
+            Rect r = rt.rect;
+            bool over = local.x >= r.xMin - m && local.x <= r.xMax + m && local.y >= r.yMin - m && local.y <= r.yMax + m;
+            return over && Mathf.Abs(Vector3.Dot(p - rt.position, rt.forward)) <= margin + 0.02f;
         }
 
         private void Update()
@@ -244,8 +346,8 @@ namespace ShiroMR.UI
             UpdateAimBar();
             UpdateVisible();
             // After pointing at the door the clinician faces elsewhere: the panel comes back in front
-            if (!_visible) { if (ShiroSettingsView.IsAiming) _placed = false; return; }
-            if (_head != null) Place();
+            if (!_visible) { _drag = Drag.None; if (ShiroSettingsView.IsAiming && !_pinned) _placed = false; return; }
+            if (_head != null) { if (_placed) UpdateDrag(); Place(); }
             if (Time.time < _badgeBlinkUntil) BlinkBadge();
 
             _refreshIn -= Time.deltaTime;
@@ -277,6 +379,7 @@ namespace ShiroMR.UI
             if (!_placed)
             {
                 t.SetPositionAndRotation(target, rot);
+                t.localScale = Vector3.one * 0.001f * PanelScale;   // within reach: its own size
                 _placed = true;
                 return;
             }
@@ -765,6 +868,14 @@ namespace ShiroMR.UI
 
             // One patient (stage 3): in place of the list, in the same frame
             _patientView.Build(_canvas.transform, this);
+
+            // The grab bar under the bottom edge (final fixes): a short line; pinch and hold it to move
+            // the panel. Not pressed by a fingertip (a pinch takes it); the ray can point at it.
+            _grab = ShiroUIKit.Button(_canvas.transform, "GrabBar", null, ButtonKind.Quiet, () => { });
+            ShiroUIKit.Place(_grab, (W - GrabW) / 2f, H + GrabGap, GrabW, GrabHitH);
+            _grab.Pokeable = false;
+            _grabLine = ShiroUIKit.Panel(_grab.transform, "Line", ShiroTheme.TextDim, GrabLineH / 2f);
+            ShiroUIKit.Place(_grabLine, (GrabW - GrabLineW) / 2f, (GrabHitH - GrabLineH) / 2f, GrabLineW, GrabLineH);
             _canvas.gameObject.SetActive(false);
 
             // The aiming bar (room alignment)
