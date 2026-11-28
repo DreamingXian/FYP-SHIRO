@@ -67,6 +67,11 @@ async function handleWardRoutes(pathname, req, res, parsedUrl, body) {
     return true;
   }
 
+  if (pathname === '/api/ward/calibration/from-lidar' && req.method === 'GET') {
+    await wardController.getLidarCalibration(req, res, parsedUrl);
+    return true;
+  }
+
   if (pathname === '/api/ward/calibration/apply' && req.method === 'POST') {
     await wardController.applyCalibration(req, res, body);
     return true;

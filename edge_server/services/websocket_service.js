@@ -19,8 +19,8 @@ const MAX_MESSAGE_BYTES = 16 * 1024;
 
 const RSSI_AT_1M = { min: -120, max: 0 };   // calibration value A, dBm
 const PATH_LOSS = { min: 0.5, max: 10 };    // calibration value n
-const ACTIVE_MODE_SECONDS = { min: 5, max: 600 };   // a requested length is checked, but ...
-const ACTIVE_MODE_FIRMWARE_SECONDS = 120;           // ... the wristband streams for its own fixed time (firmware V5.3)
+const ACTIVE_MODE_SECONDS = { min: 30, max: 600 };  // live vitals: 30 s to 10 min (wristband V5.4)
+const ACTIVE_MODE_DEFAULT_SECONDS = 120;            // when no length is asked for (and older wristbands: always)
 const WARD_COORDINATE = { min: -100, max: 100 }; // m from the ward's corner
 const PERSON_HEIGHT = { min: 0.5, max: 2.5 };    // m, measured by the headset
 
@@ -50,10 +50,17 @@ function validateCommand(cmd) {
     case 'SET_ACTIVE_MODE': {
       const tagId = requireDeviceRef(cmd.tag_id || data.tagId, 'tag_id');
       const targetMac = optionalMac(cmd.target_mac || data.targetMac, 'target_mac');
-      optionalInt(cmd.duration !== undefined ? cmd.duration : data.duration, 'duration', ACTIVE_MODE_SECONDS, null);
-      // The anchor only tells the wristband to start; it streams for its own fixed time,
-      // so that is the length sent and reported back
-      return { action: cmd.action, tagId, targetMac, duration: ACTIVE_MODE_FIRMWARE_SECONDS };
+      const duration = optionalInt(cmd.duration !== undefined ? cmd.duration : data.duration, 'duration', ACTIVE_MODE_SECONDS, null);
+      // The anchor passes the length on (ACTIVE:<seconds>); a wristband before V5.4 streams 120 s
+      return { action: cmd.action, tagId, targetMac, duration: duration || ACTIVE_MODE_DEFAULT_SECONDS };
+    }
+
+    // B3 (final fixes): live vitals stop before their time; the wristband goes back to
+    // its 3-minute measurements (a fall alert keeps it live until the alert is over)
+    case 'SET_PASSIVE_MODE': {
+      const tagId = requireDeviceRef(cmd.tag_id || data.tagId, 'tag_id');
+      const targetMac = optionalMac(cmd.target_mac || data.targetMac, 'target_mac');
+      return { action: cmd.action, tagId, targetMac };
     }
 
     // A headset sees the patient of a wristband (linked to a person its depth sensor
@@ -120,8 +127,14 @@ async function findWristbandMac(tagId) {
  * the wristband most strongly now. Two anchors connecting to the same wristband
  * at once would make both connections fail.
  */
+/**
+ * KEY LOGIC: a live-vitals command (start with a length, or stop) for one wristband goes
+ * through ONE anchor, the one that hears it most strongly; that anchor connects to the
+ * wristband and writes ACTIVE:<seconds> or PASSIVE to its control characteristic.
+ */
 async function handleActiveMode(cmd) {
   const { tagId, duration } = cmd;
+  const stop = cmd.action === 'SET_PASSIVE_MODE';
 
   // The anchors address a wristband by its MAC address. Find it when the
   // command names the wristband by its device ID only.
@@ -137,18 +150,19 @@ async function handleActiveMode(cmd) {
   }
 
   const { publishMqtt } = require('./mqtt_service');
-  const sent = publishMqtt('shiro/control/mode', {
-    cmd: 'SET_ACTIVE',
-    target_tag: tagId,
-    target_mac: targetMac,
-    target_anchor: best.anchorMac,
-    duration
-  });
+  const sent = publishMqtt('shiro/control/mode', stop
+    ? { cmd: 'SET_PASSIVE', target_tag: tagId, target_mac: targetMac, target_anchor: best.anchorMac }
+    : { cmd: 'SET_ACTIVE', target_tag: tagId, target_mac: targetMac, target_anchor: best.anchorMac, duration });
   if (!sent) throw new HttpError(503, 'The MQTT broker is not running, so the command could not be sent.');
 
   const deviceService = require('./device_service');
   const enrolledAnchor = deviceService.findEnrolledDeviceByMac(best.anchorMac);
   const viaAnchor = enrolledAnchor ? enrolledAnchor.device_id : best.anchorMac;
+  if (stop) {
+    logger.info(`[ACTIVE MODE STOP] Live vitals of ${tagId} (${targetMac}) stopped through anchor ${viaAnchor} (${best.rssi} dBm)`);
+    broadcastToClients({ type: 'ACTIVE_MODE_ENDED', tag_id: tagId, target_mac: targetMac, via_anchor: viaAnchor, timestamp: new Date().toLocaleTimeString() });
+    return;
+  }
   logger.info(`[ACTIVE MODE TRIGGER] 1 Hz monitoring for ${tagId} (${targetMac}, ${duration}s) sent through anchor ${viaAnchor} (${best.rssi} dBm, heard by ${best.heardBy} anchor(s))`);
 
   broadcastToClients({
@@ -272,6 +286,9 @@ function initWebSocketServer(httpServer) {
         } else if (cmd.action === 'SET_ACTIVE_MODE') {
           await handleActiveMode(cmd);
           await audit.record({ actor: ws.actor, action: 'ACTIVE_MODE', targetType: 'DEVICE', targetId: cmd.tagId, details: { duration: cmd.duration }, ip });
+        } else if (cmd.action === 'SET_PASSIVE_MODE') {
+          await handleActiveMode(cmd);
+          await audit.record({ actor: ws.actor, action: 'ACTIVE_MODE_STOP', targetType: 'DEVICE', targetId: cmd.tagId, details: {}, ip });
         } else if (cmd.action === 'PATIENT_SEEN') {
           // Five times a second per patient: not audited one by one (start and end are logged)
           const ipsService = require('./ips_service');

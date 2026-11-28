@@ -25,6 +25,7 @@
 #include "../shiro_wristband_vitals/pulse_estimator.h"
 #include "../shiro_wristband_vitals/shiro_packet.h"
 #include "../shiro_wristband_vitals/vitals_filter.h"
+#include "../shiro_wristband_vitals/motion_classifier.h"
 #include "../shiro_lidar_node/rplidar_protocol.h"
 #include "../shiro_lidar_node/scan_frame.h"
 
@@ -1064,6 +1065,100 @@ static void testPulseRecordings() {
 // ---------------------------------------------------------------------------
 // LiDAR node (Phase 10): RPLIDAR protocol and the scan message
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Motion state (motion_classifier.h, V5.4): synthetic 50 Hz traces
+// ---------------------------------------------------------------------------
+static uint32_t g_motionSeed = 12345;
+static float motionNoise(float sd) {   // repeatable, roughly normal (sum of uniforms)
+  float s = 0.0f;
+  for (int i = 0; i < 6; i++) {
+    g_motionSeed = g_motionSeed * 1103515245u + 12345u;
+    s += ((g_motionSeed >> 8) & 0xFFFF) / 65535.0f - 0.5f;
+  }
+  return s * sd * 1.41f;
+}
+
+/** Feeds seconds of a trace; returns the share of the last half that showed state. */
+template <typename F>
+static float feedMotion(MotionClassifier& m, float seconds, F trace, MotionState want, float& t) {
+  int n = (int)(seconds * 50.0f), hits = 0, counted = 0;
+  for (int i = 0; i < n; i++, t += 0.02f) {
+    MotionState s = m.update(trace(t));
+    if (i >= n / 2) { counted++; if (s == want) hits++; }
+  }
+  return counted ? (float)hits / counted : 0.0f;
+}
+
+static void testMotionClassifier() {
+  section("motion state: still, walking, hand movement (V5.4)");
+  const float pi = 3.14159265f;
+  float t = 0.0f;
+
+  // Still on a table, sensor noise only
+  MotionClassifier m;
+  CHECK(feedMotion(m, 6, [&](float) { return 1.0f + motionNoise(0.01f); }, MOTION_STATE_STATIONARY, t) > 0.99f);
+
+  // Walking at 1.8 steps a second: step jolts plus the arm's swing at half that, with noise
+  for (float steps : {1.4f, 1.8f, 2.2f}) {
+    MotionClassifier w;
+    float tw = 0.0f;
+    auto walk = [&](float x) {
+      return 1.0f + 0.18f * std::sin(2 * pi * steps * x) + 0.10f * std::sin(pi * steps * x + 0.7f) + motionNoise(0.04f);
+    };
+    CHECK(feedMotion(w, 8, walk, MOTION_STATE_WALKING, tw) > 0.9f);
+  }
+
+  // Walking with the arm held still (carrying something): small step jolts only
+  {
+    MotionClassifier w;
+    float tw = 0.0f;
+    auto steps = [&](float x) { return 1.0f + 0.09f * std::sin(2 * pi * 1.7f * x) + motionNoise(0.02f); };
+    CHECK(feedMotion(w, 8, steps, MOTION_STATE_WALKING, tw) > 0.9f);
+  }
+
+  // Hand movement without a rhythm (gestures, eating): not walking
+  {
+    MotionClassifier h;
+    float th = 0.0f;
+    float level = 1.0f;
+    auto gestures = [&](float) { level += motionNoise(0.05f); level += (1.0f - level) * 0.05f; return level + motionNoise(0.03f); };
+    float walking = feedMotion(h, 10, gestures, MOTION_STATE_WALKING, th);
+    CHECK(walking < 0.1f);
+    CHECK(h.state() == MOTION_STATE_HAND_MOVEMENT);
+  }
+
+  // Typing or tremor: fast (5 Hz) small movement, outside the step rhythm
+  {
+    MotionClassifier h;
+    float th = 0.0f;
+    auto typing = [&](float x) { return 1.0f + 0.08f * std::sin(2 * pi * 5.0f * x) + motionNoise(0.02f); };
+    CHECK(feedMotion(h, 8, typing, MOTION_STATE_WALKING, th) < 0.1f);
+  }
+
+  // Walking, then stopping: still again within 3 s; a single 0.3 s pause is not stopping
+  {
+    MotionClassifier w;
+    float tw = 0.0f;
+    auto walk = [&](float x) { return 1.0f + 0.2f * std::sin(2 * pi * 1.8f * x) + motionNoise(0.03f); };
+    feedMotion(w, 6, walk, MOTION_STATE_WALKING, tw);
+    CHECK(w.state() == MOTION_STATE_WALKING);
+    bool stillAfterPause = false;
+    for (int i = 0; i < 15; i++, tw += 0.02f) if (w.update(1.0f + motionNoise(0.01f)) != MOTION_STATE_WALKING) stillAfterPause = true;
+    CHECK(!stillAfterPause);
+    feedMotion(w, 1, walk, MOTION_STATE_WALKING, tw);
+    int samplesToStill = 0;
+    while (w.state() != MOTION_STATE_STATIONARY && samplesToStill < 500) { w.update(1.0f + motionNoise(0.01f)); samplesToStill++; tw += 0.02f; }
+    CHECK(samplesToStill <= 150);   // 3 s
+  }
+
+  // Bad samples are ignored
+  {
+    MotionClassifier b;
+    CHECK(b.update(std::nanf("")) == MOTION_STATE_STATIONARY);
+    CHECK(b.update(-1.0f) == MOTION_STATE_STATIONARY);
+  }
+}
+
 static void testLidarDescriptors() {
   section("LiDAR: answer descriptors, health and info");
   rplidar::Descriptor d;
@@ -1231,6 +1326,7 @@ int main() {
   testPulseSpo2();
   testPulseRecordings();
   testPacketHeaderCopies();
+  testMotionClassifier();
   testLidarDescriptors();
   testLidarSamples();
   testLidarStream();

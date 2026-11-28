@@ -294,6 +294,17 @@ async function getCalibrationStatus(req, res) {
   }
 }
 
+/** C2: the A and n proposed for each anchor from the readings taken while the LiDAR followed a wristband. */
+async function getLidarCalibration(req, res, parsedUrl) {
+  try {
+    const wardId = requireId(parsedUrl.searchParams.get('ward_id'), 'ward_id');
+    const ipsService = require('../services/ips_service');
+    sendJson(res, 200, { success: true, ...ipsService.getLidarCalibrationProposal(wardId) });
+  } catch (err) {
+    sendFailure(res, err, 'getLidarCalibration');
+  }
+}
+
 async function applyCalibration(req, res, body) {
   try {
     const calibrationService = require('../services/calibration_service');
@@ -374,6 +385,7 @@ module.exports = {
   resetDefault,
   startCalibration,
   getCalibrationStatus,
+  getLidarCalibration,
   applyCalibration,
   resetCalibration,
   saveSpatialAnchor,

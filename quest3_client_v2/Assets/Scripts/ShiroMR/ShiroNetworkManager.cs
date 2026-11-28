@@ -67,6 +67,8 @@ namespace ShiroMR
         public event Action<IpsPositionUpdate> OnAnyPositionUpdated;
         /// <summary>Answer to a 1 Hz request: (tag ID, started, text for the clinician, seconds).</summary>
         public event Action<string, bool, string, int> OnActiveModeResult;
+        /// <summary>B3: live vitals stopped (tag, ok, text): ok false when the stop was refused.</summary>
+        public event Action<string, bool, string> OnActiveModeEnded;
         /// <summary>The clinician this headset is assigned to changed (null = nobody).</summary>
         public event Action<ClinicianRef> OnAssignmentChanged;
 
@@ -592,6 +594,19 @@ namespace ShiroMR
             return true;
         }
 
+        /// <summary>B3: stops live vitals before their time (SET_PASSIVE_MODE). The answer arrives as OnActiveModeEnded.</summary>
+        public bool RequestPassiveMode(string tagId, string macAddress)
+        {
+            if (string.IsNullOrEmpty(tagId) || !isWsConnected) return false;
+            string safeTag = System.Text.RegularExpressions.Regex.Replace(tagId, "[^A-Za-z0-9_:-]", "");
+            string safeMac = System.Text.RegularExpressions.Regex.Replace(macAddress ?? "", "[^A-Fa-f0-9:]", "");
+            _lastActiveModeTag = safeTag;
+            string json = "{\"action\":\"SET_PASSIVE_MODE\",\"tag_id\":\"" + safeTag + "\"" +
+                          (safeMac.Length == 17 ? ",\"target_mac\":\"" + safeMac + "\"" : "") + "}";
+            _ = SendSafeAsync(json, CancellationToken.None);
+            return true;
+        }
+
         /// <summary>
         /// Tells the edge server where this headset sees the patient of a wristband (a person
         /// its depth sensor sees, linked to the wristband), in ward coordinates: the maps then
@@ -970,12 +985,25 @@ namespace ShiroMR
                         }
                         break;
 
+                    case "ACTIVE_MODE_ENDED":
+                        var ended = JsonUtility.FromJson<ActiveModeEngagedMessage>(json);
+                        if (ended != null && !string.IsNullOrEmpty(ended.tag_id))
+                        {
+                            _mainThreadQueue.Enqueue(() => OnActiveModeEnded?.Invoke(ended.tag_id, true, "Live vitals stopped: a reading every 3 minutes again."));
+                        }
+                        break;
+
                     case "ERROR":
                         var cmdErr = JsonUtility.FromJson<CommandErrorMessage>(json);
                         if (cmdErr != null && cmdErr.action == "SET_ACTIVE_MODE")
                         {
                             string tag = _lastActiveModeTag;
                             _mainThreadQueue.Enqueue(() => OnActiveModeResult?.Invoke(tag, false, cmdErr.error ?? "refused by the edge server", 0));
+                        }
+                        else if (cmdErr != null && cmdErr.action == "SET_PASSIVE_MODE")
+                        {
+                            string tag = _lastActiveModeTag;
+                            _mainThreadQueue.Enqueue(() => OnActiveModeEnded?.Invoke(tag, false, cmdErr.error ?? "refused by the edge server"));
                         }
                         break;
 

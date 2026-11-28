@@ -33,6 +33,7 @@ const RULES = [
   ['DELETE', '/api/ward/config', ACCESS.ADMIN],
   ['POST', '/api/ward/reset-default', ACCESS.ADMIN],
   ['POST', '/api/ward/calibration/start', ACCESS.ADMIN],
+  ['GET', '/api/ward/calibration/from-lidar', ACCESS.ADMIN],
   ['POST', '/api/ward/calibration/apply', ACCESS.ADMIN],
   ['POST', '/api/ward/calibration/reset', ACCESS.ADMIN],
   ['POST', '/api/room-sensors/learn', ACCESS.ADMIN],          // stores a LiDAR's empty room
@@ -91,6 +92,7 @@ function decide(access, actor) {
 const COMMAND_ACCESS = Object.freeze({
   UPDATE_CALIBRATION: ACCESS.ADMIN,
   SET_ACTIVE_MODE: ACCESS.STAFF_OR_HEADSET,
+  SET_PASSIVE_MODE: ACCESS.STAFF_OR_HEADSET,
   DEVICE_HANDSHAKE: 'HEADSET',
   DEVICE_HEARTBEAT: 'HEADSET',
   PATIENT_SEEN: 'HEADSET'        // a headset's depth position of a linked patient
