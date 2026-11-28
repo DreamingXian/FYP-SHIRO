@@ -52,6 +52,12 @@ const RELEASE_WINDOW_MS = 2000;
 const RELEASE_DISTANCE_M = 0.8;
 // C2 (final fixes): RSSI and true distance pairs while the LiDAR follows a wristband
 const bleCalibration = require('./ips/ble_calibration');
+const zones = require('./ips/zones');
+
+// Final fixes B6: the zones of each ward (beds, door; from its layout) and the zone each
+// tag is shown in (with hysteresis, zones.trackZone)
+let wardZoneMaps = new Map();
+const tagZones = new Map();
 const lidarRssiPairs = new Map();   // wardId -> Map(anchor_id -> [{ rssi, distance, device_id }])
 const PAIRS_PER_ANCHOR = 3000;      // about 5 minutes of a followed wristband
 
@@ -316,6 +322,19 @@ async function reloadWardAnchorsCache() {
       if (data.mac_address) newAnchorMap.set(data.mac_address.replace(/:/g, ''), data);
     }
     anchorToWardMap = newAnchorMap;
+
+    // B6: the zones of every ward (ward_service requires this file, so it is loaded here)
+    const wardService = require('./ward_service');
+    const newZoneMaps = new Map();
+    for (const r of rooms) {
+      try {
+        const layout = await wardService.getWardConfig(r.ward_id);
+        if (layout) newZoneMaps.set(r.ward_id, zones.buildZones(layout));
+      } catch (err) {
+        logger.warn(`[IPS ENGINE] No zones for ${r.ward_id}: ${err.message}`);
+      }
+    }
+    wardZoneMaps = newZoneMaps;
 
     logger.info(`[IPS ENGINE] Cached ${anchors.length} assigned anchors across ${rooms.length} wards.`);
   } catch (err) {
@@ -640,7 +659,7 @@ function recordAnchorReading({ anchorId, anchorMac, tagId, tagMac, rawRssi, time
       calibration: getCalibration(),
       timestamp: now,
       // A headset or the LiDAR that sees the patient gives the map position (x, y); ble_x / ble_y stay Bluetooth
-      ...headsetPositions.positionFields({ x: smoothX, y: smoothY }, headsetPositions.fresh(canonicalTagId, now), lidarPositions.fresh(canonicalTagId, now))
+      ...mapFields(canonicalTagId, wardId, { x: smoothX, y: smoothY }, now)
     });
 
     // Log spatial trajectory to InfluxDB (Table 4.10)
@@ -708,8 +727,30 @@ function currentPositionMessage(tagId, now = Date.now()) {
     // Offline: no anchor hears it. Otherwise left out, so the map keeps the anchors last heard
     anchors_used: pos.status === 'OFFLINE' ? [] : undefined,
     timestamp: pos.status === 'OFFLINE' ? pos.last_seen : now,
-    ...headsetPositions.positionFields(pos, headsetPositions.fresh(tagId, now), lidarPositions.fresh(tagId, now))
+    ...mapFields(tagId, pos.ward_id, pos, now)
   };
+}
+
+/**
+ * The map position of a tag (the headset's, else the LiDAR's, else Bluetooth; see
+ * headsetPositions.positionFields) with, from the final fixes B6, the zone it is shown in
+ * (zone_id, zone_type, zone_label; with hysteresis) and the radius of its uncertainty
+ * circle (uncertainty_m).
+ */
+function mapFields(tagId, wardId, ble, now = Date.now()) {
+  const fields = headsetPositions.positionFields(ble, headsetPositions.fresh(tagId, now), lidarPositions.fresh(tagId, now));
+  const source = fields.source || 'BLE';
+  fields.uncertainty_m = zones.UNCERTAINTY_M[source] || zones.UNCERTAINTY_M.BLE;
+  const zoneMap = wardZoneMaps.get(fields.ward_id || wardId);
+  if (zoneMap && Number.isFinite(fields.x) && Number.isFinite(fields.y)) {
+    const state = zones.trackZone(tagZones.get(tagId) || null, zones.zoneAt(zoneMap, fields.x, fields.y), now,
+      zones.ZONE_HOLD_MS[source] || zones.ZONE_HOLD_MS.BLE);
+    tagZones.set(tagId, state);
+    fields.zone_id = state.zone.id;
+    fields.zone_type = state.zone.type;
+    fields.zone_label = state.zone.label;
+  }
+  return fields;
 }
 
 /** The current position message of every tracked tag (see currentPositionMessage). */
@@ -878,8 +919,7 @@ function stopOfflineWatchdog() {
 
 /** A tag's cached position with the headset's or the LiDAR's position applied while fresh. */
 function withHeadsetPosition(tagId, pos, now = Date.now()) {
-  const seen = headsetPositions.fresh(tagId, now);
-  return { ...pos, ...headsetPositions.positionFields(pos, seen, lidarPositions.fresh(tagId, now)) };
+  return { ...pos, ...mapFields(tagId, pos.ward_id, pos, now) };
 }
 
 /**
@@ -948,6 +988,7 @@ function purgeTag(tagId, mac = null) {
   for (const k of keysToPurge) {
     tagSmoothedPositions.delete(k);
     tagKinematics.delete(k);
+    tagZones.delete(k);
     headsetPositions.end(k);
     lidarPositions.end(k);
 

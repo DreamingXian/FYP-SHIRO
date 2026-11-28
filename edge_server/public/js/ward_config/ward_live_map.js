@@ -314,6 +314,15 @@
     if (pos.source === 'LIDAR' && pos.lidarHeld && pos.lidarInBed) {
       const bed = beds.find(b => inRect(bedRect(b), pos.x, pos.y, 0.5));
       main = `🛏 In bed${bed ? ` (${bedName(bed)})` : ''}`;
+    } else if (pos.zoneType) {
+      // Final fixes B6: the zone from the edge server, which changes only after the patient
+      // stayed in the new zone for 3 s (Bluetooth) or 1 s (LiDAR, headset): no flicker at an edge
+      const bed = pos.zoneType === 'BED' ? beds.find(b => String(b.bed_code || b.bed_id) === pos.zoneLabel) : null;
+      main = pos.zoneType === 'DOOR' ? '🚪 At the door'
+        : pos.zoneType === 'BED' ? `By ${bed ? bedName(bed) : pos.zoneLabel}${own && bed === own ? ' (own bed)' : ''}`
+          : pos.zoneType === 'OUTSIDE' ? 'Outside the room (estimate)'
+            : 'In the room';
+      if (pos.source === 'LIDAR' && pos.lidarHeld) main = `⏸ ${main}, not seen just now`;
     } else if (inRect(doorRect(activeWard), pos.x, pos.y)) {
       main = '🚪 At the door';
     } else {
@@ -323,7 +332,7 @@
     }
     const sub = pos.source === 'HEADSET' ? 'Seen by a headset'
       : pos.source === 'LIDAR' ? (pos.lidarHeld ? 'Where the LiDAR last saw them' : 'Seen by the LiDAR (about ±0.1 m)')
-        : 'Estimated from Bluetooth (about ±1 m)';
+        : `Estimated from Bluetooth (about ±${Number.isFinite(pos.uncertaintyM) ? pos.uncertaintyM.toFixed(1) : '1'} m: the circle on the map)`;
     return { main, sub };
   }
 
@@ -688,6 +697,7 @@
     const ACTIVITY_TEXT = { STATIONARY: 'Still', HAND_MOVEMENT: 'Moving hands', WALKING: 'Walking', FALL_EMERGENCY: 'FALL' };
     const activity = vitals.motion || (pos && pos.motion_state);
     setText('live-map-val-activity', activity ? (ACTIVITY_TEXT[activity] || String(activity).toLowerCase()) : '--');
+
 
     // Technician details
     setText('live-map-val-coords', pos && pos.x !== undefined ? `(${pos.x.toFixed(2)} m, ${pos.y.toFixed(2)} m), ${pos.source || 'BLE'}` : '--');
@@ -1413,6 +1423,23 @@
       const subject = trackedSubjects.find(s => s.device_id === tagId);
       const r = Math.max(15, 0.225 * t.scale);
       ctx.save();
+
+      // B6: where the patient may be. The circle holds about 2 of 3 positions (Bluetooth 1 m,
+      // measured by replaying the position tests); LiDAR and headset are nearly exact
+      if (!off && pos.source === 'BLE' && Number.isFinite(pos.uncertaintyM)) {
+        const ur = pos.uncertaintyM * t.scale;
+        if (ur > r + 2) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, ur, 0, Math.PI * 2);
+          ctx.fillStyle = isSelected ? 'rgba(37, 99, 235, 0.10)' : 'rgba(100, 116, 139, 0.07)';
+          ctx.fill();
+          ctx.setLineDash([5, 5]);
+          ctx.strokeStyle = isSelected ? 'rgba(37, 99, 235, 0.45)' : 'rgba(100, 116, 139, 0.30)';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
 
       // The Bluetooth estimate: only for the chosen patient, when the LiDAR or a headset gives the position
       if (isSelected && !off && (pos.source === 'LIDAR' || pos.source === 'HEADSET') && pos.bleX !== undefined && pos.bleY !== undefined) {
@@ -2461,7 +2488,11 @@
       lidarHeld: !!msg.lidar_held,
       lidarInBed: !!msg.lidar_in_bed,
       bleX: msg.has_ble ? msg.ble_x : undefined,
-      bleY: msg.has_ble ? msg.ble_y : undefined
+      bleY: msg.has_ble ? msg.ble_y : undefined,
+      // Final fixes B6: the zone shown (with hysteresis, server side) and how sure the position is
+      zoneLabel: typeof msg.zone_label === 'string' ? msg.zone_label : undefined,
+      zoneType: typeof msg.zone_type === 'string' ? msg.zone_type : undefined,
+      uncertaintyM: Number.isFinite(msg.uncertainty_m) ? msg.uncertainty_m : undefined
     };
     const existing = liveTagPositions.get(tagId);
     if (!existing) {

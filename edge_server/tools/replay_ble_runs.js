@@ -53,6 +53,7 @@ function stats(errors) {
     n,
     mean: n ? round(s.reduce((a, b) => a + b, 0) / n, 2) : null,
     median: round(pct(0.5), 2),
+    p68: round(pct(0.68), 2),   // the radius of the uncertainty circle (final fixes B6)
     p95: round(pct(0.95), 2),
     within_1m: n ? round(100 * s.filter(e => e <= 1.0).length / n, 1) : null
   };
