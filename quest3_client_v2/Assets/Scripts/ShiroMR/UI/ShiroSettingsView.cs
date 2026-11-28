@@ -407,6 +407,8 @@ namespace ShiroMR.UI
             _savedAt = Time.time;
             var net = ShiroNetworkManager.Instance;
             _setupMsg = $"Saved on this headset and on the edge server. This headset now finds {ShiroWardPanel.WardTitle(net)} by itself when you walk in.";
+            string cleared = WardAlignmentTool.Instance != null ? WardAlignmentTool.Instance.LastClearedNote : "";
+            if (!string.IsNullOrEmpty(cleared)) _setupMsg += " " + cleared;   // B7
             _setupMsgColour = ShiroTheme.GoodText;
         }
 
@@ -519,7 +521,10 @@ namespace ShiroMR.UI
             _moveBtn.SetInteractable(probe != null);
             _linkingBtn.SetText(link != null && link.LinkingEnabled ? "Person linking: on" : "Person linking: off");
             _linkingBtn.SetInteractable(link != null);
-            _fakeBtn.SetText(link != null && link.FakeEnabled ? "Test wristband: on" : "Test wristband: off");
+            _fakeBtn.SetText(link == null || !link.FakeEnabled ? "Test wristband: off"
+                : link.FakeMotion == ShiroPatientLinking.FakeMotionMode.Walking ? "Test wristband: walking"
+                : link.FakeMotion == ShiroPatientLinking.FakeMotionMode.Still ? "Test wristband: still"
+                : "Test wristband: on");
             _fakeBtn.SetInteractable(link != null);
             _outlineBtn.SetText(twin != null && twin.showDigitalTwinOverlay ? "Room outline: on" : "Room outline: off");
             _outlineBtn.SetInteractable(twin != null);
@@ -769,7 +774,7 @@ namespace ShiroMR.UI
             _fakeBtn = Btn(a, "TestWristband", "Test wristband: off", ButtonKind.Secondary, () =>
             {
                 var link = ShiroPatientLinking.Instance;
-                if (link != null) link.SetFakeEnabled(!link.FakeEnabled);
+                if (link != null) link.CycleFake();   // off, on, walking, still, off (B5)
                 Refresh();
             }, x2, 86, bw);
             _outlineBtn = Btn(a, "RoomOutline", "Room outline: on", ButtonKind.Secondary, () =>

@@ -858,6 +858,8 @@ namespace ShiroMR
 
         /// <summary>Version 2: saving the spatial anchor ended (true: on the headset and on the edge server).</summary>
         public event Action<bool> OnAnchorSaved;
+        /// <summary>B7: after a save, which other ward's alignment at the same spot was cleared ("" if none).</summary>
+        public string LastClearedNote { get; private set; } = "";
 
         /// <summary>
         /// Version 2: stops pointing at the door frame without aligning. The earlier
@@ -986,7 +988,27 @@ namespace ShiroMR
             StartCoroutine(SendAnchorToServerRoutine(wardId, realUuid));
         }
 
-        private IEnumerator SendAnchorToServerRoutine(string wardId, string anchorUuid)
+        /// <summary>
+        /// B7: forgets another ward's alignment on this headset (its saved position and anchor
+        /// reference) and removes this headset's anchor of it on the edge server. The active
+        /// ward is not touched.
+        /// </summary>
+        public void ForgetWardAlignment(string wardId)
+        {
+            if (string.IsNullOrEmpty(wardId)) return;
+            ShiroNetworkManager.Instance?.RememberOwnAnchor(wardId, "");
+            string key = $"WARD_ALIGN_{wardId}";
+            PlayerPrefs.DeleteKey($"{key}_PX");
+            PlayerPrefs.DeleteKey($"{key}_PY");
+            PlayerPrefs.DeleteKey($"{key}_PZ");
+            PlayerPrefs.DeleteKey($"{key}_RY");
+            PlayerPrefs.DeleteKey($"{key}_SAVED");
+            PlayerPrefs.DeleteKey($"WARD_ANCHOR_UUID_{wardId}");
+            PlayerPrefs.Save();
+            StartCoroutine(SendAnchorToServerRoutine(wardId, "", true));
+        }
+
+        private IEnumerator SendAnchorToServerRoutine(string wardId, string anchorUuid, bool quiet = false)
         {
             if (ShiroNetworkManager.Instance == null) yield break;
             string url = $"http://{ShiroNetworkManager.Instance.serverIp}:{ShiroNetworkManager.Instance.serverPort}/api/ward/save-anchor";
@@ -1003,10 +1025,24 @@ namespace ShiroMR
                 req.timeout = 5;
 
                 yield return req.SendWebRequest();
-                if (req.result == UnityWebRequest.Result.Success)
+                if (quiet)
+                {
+                    // B7: another ward's anchor removed; the message of the save stays on screen
+                    if (req.result == UnityWebRequest.Result.Success) Debug.Log($"[SHIRO ALIGN] Removed this headset's anchor of {wardId} on the edge server.");
+                    else Debug.LogWarning($"[SHIRO ALIGN] Could not remove the anchor of {wardId} on the edge server: {req.error}");
+                }
+                else if (req.result == UnityWebRequest.Result.Success)
                 {
                     Debug.Log($"[SHIRO ALIGN] Persistent Spatial Anchor synced to Edge Server: {anchorUuid}");
-                    Notify("💾 Spatial anchor saved on the headset and sent to the edge server. It is restored on restart and after the headset sleeps.", MsgOk);
+                    // B7: a ward aligned at this same spot before is forgotten (one room, one ward)
+                    List<string> cleared = !string.IsNullOrEmpty(anchorUuid) && ShiroWardAutoDetect.Instance != null
+                        ? ShiroWardAutoDetect.Instance.ForgetWardsAtSameSpot(wardId)
+                        : null;
+                    string also = cleared != null && cleared.Count > 0
+                        ? $" {string.Join(", ", cleared)} was aligned at this same spot before: its alignment was cleared."
+                        : "";
+                    LastClearedNote = also.Trim();
+                    Notify("💾 Spatial anchor saved on the headset and sent to the edge server. It is restored on restart and after the headset sleeps." + also, MsgOk);
                     OnAnchorSaved?.Invoke(true);
                 }
                 else

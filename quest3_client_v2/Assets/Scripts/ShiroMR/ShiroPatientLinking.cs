@@ -32,8 +32,14 @@
 // person candidate near it (for example the clothes rack after it was moved),
 // the panel should link to that person and stay there while the fake position
 // keeps wandering. The fake panel uses the recorded height of the first patient
-// of the ward that has one (or none), and no motion state (neutral). It is not
-// a real wristband and is never sent to the edge server.
+// of the ward that has one (or none). It is not a real wristband and is never
+// sent to the edge server.
+// Final fixes B5 (8D-6): the test wristband also has a motion state, so the motion
+// rule of the linking can be tried alone. The Settings button steps through
+//   off -> on (no motion state: neutral) -> on, walking -> on, still -> off.
+// "Walking" keeps the position wandering and says WALKING: a person standing still
+// then scores lower (MotionMismatch), a person walking scores normally. "Still" stops
+// the wandering and says STATIONARY: now a walking person scores lower.
 // Creates itself when the scene loads: nothing has to be added to the scene.
 // =============================================================================
 using System.Collections.Generic;
@@ -56,6 +62,9 @@ namespace ShiroMR
 
         public bool LinkingEnabled { get; private set; }
         public bool FakeEnabled { get; private set; }
+        /// <summary>The motion state the test wristband reports (B5).</summary>
+        public enum FakeMotionMode { Neutral, Walking, Still }
+        public FakeMotionMode FakeMotion { get; private set; } = FakeMotionMode.Neutral;
         /// <summary>While choosing a person by hand: the detected person aimed at, or -1.</summary>
         public int AimedTrackId { get; private set; } = -1;
         /// <summary>Measured height of the person aimed at (m).</summary>
@@ -116,6 +125,17 @@ namespace ShiroMR
                 if (mr != null) foreach (var h in mr.Holograms.Values) if (h != null) h.ClearDepthLink();
             }
             ShiroDepthProbe.Instance?.SetSensingRequested(on);
+        }
+
+        /// <summary>The Settings button: off, on (neutral), walking, still, off again.</summary>
+        public void CycleFake()
+        {
+            if (!FakeEnabled) { FakeMotion = FakeMotionMode.Neutral; SetFakeEnabled(true); }
+            else if (FakeMotion == FakeMotionMode.Neutral) FakeMotion = FakeMotionMode.Walking;
+            else if (FakeMotion == FakeMotionMode.Walking) FakeMotion = FakeMotionMode.Still;
+            else { SetFakeEnabled(false); FakeMotion = FakeMotionMode.Neutral; }
+            UpdateFakeLabel();
+            ReportFake();
         }
 
         public void SetFakeEnabled(bool on)
@@ -268,7 +288,7 @@ namespace ShiroMR
 
                 bool fake = tag == FakeTag;
                 Vector3 ble = holo.IpsWorldPosition;
-                WristMotion motion = fake ? WristMotion.Unknown : ToMotion(holo.motionState);
+                WristMotion motion = fake ? FakeWristMotion() : ToMotion(holo.motionState);
                 float heightM = fake ? _fakeHeightM : HeightOf(mr.FindSubject(tag));
                 linker.Update(tracks, holo.HasIpsPosition, ble.x, ble.z, motion, heightM, now);
                 holo.SetDepthLink(linker.State, new Vector3(linker.X, 0f, linker.Z), linker.Reason, linker.LinkedHeight);
@@ -366,8 +386,28 @@ namespace ShiroMR
 
             EnsureFakeMarker();
             _fakeMarker.SetActive(true);
-            _fakeLabel.text = _fakeHeightM > 0f ? $"fake wristband · patient {_fakeHeightM:0.00} m" : "fake wristband · height not recorded";
+            UpdateFakeLabel();
             ReportFake();
+        }
+
+        private WristMotion FakeWristMotion()
+        {
+            switch (FakeMotion)
+            {
+                case FakeMotionMode.Walking: return WristMotion.Moving;
+                case FakeMotionMode.Still: return WristMotion.Still;
+                default: return WristMotion.Unknown;
+            }
+        }
+
+        private string FakeMotionText() =>
+            FakeMotion == FakeMotionMode.Walking ? "walking" : FakeMotion == FakeMotionMode.Still ? "still" : "no motion state";
+
+        private void UpdateFakeLabel()
+        {
+            if (_fakeLabel == null) return;
+            string height = _fakeHeightM > 0f ? $"patient {_fakeHeightM:0.00} m" : "height not recorded";
+            _fakeLabel.text = $"fake wristband · {height} · {FakeMotionText()}";
         }
 
         private void UpdateFake()
@@ -376,8 +416,9 @@ namespace ShiroMR
             // The panel is cleared when the ward changes: make it again
             if (mr != null && !mr.Holograms.ContainsKey(FakeTag)) StartFake();
 
-            // Smooth random walk within FakeRadius of the centre
-            if ((_fakeTarget - _fakePos).sqrMagnitude < 0.0025f)
+            // Smooth random walk within FakeRadius of the centre ("still": it stays where it is)
+            if (FakeMotion == FakeMotionMode.Still) _fakeTarget = _fakePos;
+            else if ((_fakeTarget - _fakePos).sqrMagnitude < 0.0025f)
             {
                 Vector2 r = Random.insideUnitCircle * FakeRadius;
                 _fakeTarget = _fakeCentre + new Vector3(r.x, 0f, r.y);
@@ -413,7 +454,7 @@ namespace ShiroMR
             Vector3 ward = spatial != null && spatial.wardOrigin != null
                 ? spatial.wardOrigin.InverseTransformPoint(_fakePos)
                 : _fakePos;
-            holo.UpdatePosition(ward.x, ward.z, "STATIONARY");
+            holo.UpdatePosition(ward.x, ward.z, FakeMotion == FakeMotionMode.Walking ? "WALKING" : "STATIONARY");
         }
 
         private void EnsureFakeMarker()
