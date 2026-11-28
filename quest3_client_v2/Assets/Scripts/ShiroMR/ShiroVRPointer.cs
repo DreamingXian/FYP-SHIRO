@@ -18,12 +18,24 @@ namespace ShiroMR
         private static EnvironmentRaycastManager _envRaycastManager;
 
         /// <summary>
-        /// Retrieves the real-world physical floor height in Unity world space using Meta Quest's:
+        /// The real floor height (world y): the floor the depth sensor measured (ShiroFloor) when
+        /// it has seen it, else the headset's own floor level. Final fixes: the headset's floor
+        /// level can be wrong (0.24 m too high in one test room), and the pointer, the ward
+        /// alignment and the holograms all stand on this height.
+        /// </summary>
+        public static float GetPhysicalFloorHeight()
+        {
+            float? measured = ShiroFloor.Measured;
+            return measured ?? GetHeadsetFloorHeight();
+        }
+
+        /// <summary>
+        /// The headset's own floor level in Unity world space (set in its boundary setup), from Meta Quest's:
         /// 1. MRUK Scanned Room Floor Anchor (if Space Setup / Scene Model is present)
         /// 2. OVRManager FloorLevel Origin
         /// 3. Standard OpenXR & Meta XR Floor Level Tracking (FloorLevel tracking space sets floor at Y = 0.0m)
         /// </summary>
-        public static float GetPhysicalFloorHeight()
+        public static float GetHeadsetFloorHeight()
         {
             // Tier 1: MRUK Scanned Room Floor Anchor
             try
@@ -520,6 +532,7 @@ namespace ShiroMR
                                      WardAlignmentTool.Instance.currentStep != AlignmentStep.Completed);
 
                 bool hitValidEnv = false;
+                bool realSurface = false;   // the depth sensor or the room scan hit a real surface
                 float physFloorY = GetPhysicalFloorHeight();
 
                 // 1. Meta Quest 3 Hardware Depth API (EnvironmentRaycastManager)
@@ -534,9 +547,16 @@ namespace ShiroMR
                             if (envDepthHit.status == EnvironmentRaycastHitStatus.Hit)
                             {
                                 hitValidEnv = true;
+                                realSurface = true;
                                 hitDistance = Vector3.Distance(origin, envDepthHit.point);
                                 currentHitPoint = envDepthHit.point;
                                 currentHitNormal = envDepthHit.normal;
+                                // Final fixes, floor: while the floor is pointed at in room setup
+                                // (door frame foot, room corners), the hits measure the real floor
+                                var step = WardAlignmentTool.Instance != null ? WardAlignmentTool.Instance.currentStep : AlignmentStep.Idle;
+                                if (step == AlignmentStep.AimingDoorLeft || step == AlignmentStep.AimingDoorRight ||
+                                    step == AlignmentStep.AimingCornerA || step == AlignmentStep.AimingCornerB)
+                                    ShiroFloor.AddPointerHit(envDepthHit.point, envDepthHit.normal);
                             }
                         }
                     }
@@ -554,6 +574,7 @@ namespace ShiroMR
                             if (room != null && room.Raycast(ray, 15f, out RaycastHit roomHit, out MRUKAnchor anchor))
                             {
                                 hitValidEnv = true;
+                                realSurface = true;
                                 hitDistance = roomHit.distance;
                                 currentHitPoint = roomHit.point;
                                 currentHitNormal = roomHit.normal;
@@ -625,8 +646,15 @@ namespace ShiroMR
                     }
                 }
 
-                // Strict physical floor height protection: reticle can never sink below the calibrated physical floor
-                if (currentHitPoint.y < physFloorY)
+                // The reticle never sinks below the floor. A real surface the depth sensor hit is
+                // not moved (final fixes: the headset's floor level can be too high, and pushing
+                // a floor hit up to it left the dot floating above the real floor); only a hit
+                // clearly below the measured floor (noise, a reflection in a shiny floor) is.
+                // Before the floor is measured, a real hit may lie up to 0.5 m below the headset's floor.
+                float lowest = !realSurface ? physFloorY
+                    : ShiroFloor.Measured.HasValue ? physFloorY - 0.05f
+                    : physFloorY - ShiroFloor.MaxFromHeadsetFloor;
+                if (currentHitPoint.y < lowest)
                 {
                     currentHitPoint.y = physFloorY;
                 }

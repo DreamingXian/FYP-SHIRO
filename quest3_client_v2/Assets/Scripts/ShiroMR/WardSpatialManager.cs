@@ -87,6 +87,8 @@ namespace ShiroMR
             }
             currentNativeAnchor = null;
             activeAnchorUuid = "";
+            _floorCorrectionFor = null;   // a new alignment or anchor has its own floor correction
+            _floorCorrection = 0f;
             Debug.Log("[SHIRO SPATIAL] Detached and destroyed active native anchor host.");
         }
 
@@ -103,9 +105,92 @@ namespace ShiroMR
             // Maintain continuous SLAM tracking alignment to native anchor host without reparenting
             if (_nativeAnchorHost != null && currentNativeAnchor != null && wardOrigin != null)
             {
-                wardOrigin.position = _nativeAnchorHost.transform.position;
+                float anchorY = _nativeAnchorHost.transform.position.y;
+                wardOrigin.position = _nativeAnchorHost.transform.position + Vector3.up * CorrectionFor(activeAnchorUuid);
                 wardOrigin.rotation = _nativeAnchorHost.transform.rotation;
+                CorrectWardFloor(anchorY);
             }
+            else if (wardOrigin != null)
+            {
+                CorrectWardFloor(null);
+            }
+        }
+
+        // ----- Final fixes, floor: the ward stands on the floor the depth sensor sees -----
+        // KEY LOGIC: the headset's floor level can be wrong (0.24 m too high in one test room).
+        // A ward aligned on it, and its saved anchor, then float above the real floor. Once the
+        // depth sensor measured the real floor (ShiroFloor), the ward's height is corrected:
+        // height only, never its place or turn, and only when it is more than 5 cm off. The
+        // correction is kept per saved anchor (on this headset), so the next start is right
+        // at once; an anchor saved after the fix stands on the real floor and needs none.
+
+        private const float FloorTolerance = 0.05f;   // m: closer than this is left alone
+        private const float FloorRecorrect = 0.03f;   // m: a correction is changed only by more than this
+        private float _floorCorrection;               // m added to the anchor's (or saved) height
+        private string _floorCorrectionFor;           // the anchor it belongs to; "local" without an anchor
+
+        /// <summary>How far the ward floor was moved to the measured floor (m; 0 when not).</summary>
+        public float FloorCorrection => _floorCorrection;
+        /// <summary>Raised when the ward floor was moved to the measured floor (text for the clinician).</summary>
+        public event Action<string> OnFloorCorrected;
+        public string LastFloorNote { get; private set; }
+
+        private static string FloorKey(string uuid) => $"Shiro_FloorCorrection_{uuid}";
+
+        private float CorrectionFor(string uuid)
+        {
+            if (_floorCorrectionFor != uuid)
+            {
+                _floorCorrectionFor = uuid;
+                _floorCorrection = string.IsNullOrEmpty(uuid) ? 0f : PlayerPrefs.GetFloat(FloorKey(uuid), 0f);
+            }
+            return _floorCorrection;
+        }
+
+        /// <summary>The ward floor height for a new alignment: the measured floor when the depth sensor saw it.</summary>
+        private static float AlignFloor(float fromPoints)
+        {
+            float? measured = ShiroFloor.Measured;
+            return measured ?? fromPoints;
+        }
+
+        private void CorrectWardFloor(float? anchorY)
+        {
+            var tool = WardAlignmentTool.Instance;
+            float? measured = ShiroFloor.Measured;
+            if (tool == null || !tool.isAligned || !measured.HasValue || ShiroFloor.Paused) return;
+
+            float before = _floorCorrection;
+            if (anchorY.HasValue)
+            {
+                float target = measured.Value - anchorY.Value;
+                if (Mathf.Abs(target) <= FloorTolerance) target = 0f;
+                if (Mathf.Abs(target) > ShiroFloor.MaxFromHeadsetFloor) return;   // not this floor
+                if (Mathf.Abs(target - _floorCorrection) <= FloorRecorrect) return;
+                _floorCorrection = target;
+                if (!string.IsNullOrEmpty(activeAnchorUuid))
+                {
+                    PlayerPrefs.SetFloat(FloorKey(activeAnchorUuid), target);
+                    PlayerPrefs.Save();
+                }
+                Vector3 p = wardOrigin.position;
+                wardOrigin.position = new Vector3(p.x, anchorY.Value + target, p.z);
+            }
+            else
+            {
+                if (_floorCorrectionFor != "local") { _floorCorrectionFor = "local"; _floorCorrection = 0f; before = 0f; }
+                float off = measured.Value - wardOrigin.position.y;
+                if (Mathf.Abs(off) <= FloorTolerance || Mathf.Abs(off) > ShiroFloor.MaxFromHeadsetFloor) return;
+                wardOrigin.position += Vector3.up * off;
+                _floorCorrection += off;
+            }
+
+            LastFloorNote = Mathf.Abs(_floorCorrection) < 0.001f
+                ? "The ward floor is back on its saved height (it matches the measured floor)."
+                : $"The ward floor was moved {_floorCorrection * 100f:+0;-0} cm to the real floor the depth sensor sees.";
+            Debug.Log($"[SHIRO SPATIAL] Floor correction {before:+0.00;-0.00} -> {_floorCorrection:+0.00;-0.00} m " +
+                      $"(measured floor y {measured.Value:0.00}, {ShiroFloor.Source}; headset floor y {ShiroVRPointer.GetHeadsetFloorHeight():0.00}).");
+            OnFloorCorrected?.Invoke(LastFloorNote);
         }
 
         private void OnDestroy()
@@ -209,7 +294,7 @@ namespace ShiroMR
             if (_nativeAnchorHost != null && currentNativeAnchor != null)
             {
                 // Ensure wardOrigin maintains exact position relative to localized anchor
-                wardOrigin.position = _nativeAnchorHost.transform.position;
+                wardOrigin.position = _nativeAnchorHost.transform.position + Vector3.up * CorrectionFor(activeAnchorUuid);
                 wardOrigin.rotation = _nativeAnchorHost.transform.rotation;
             }
             else
@@ -354,6 +439,7 @@ namespace ShiroMR
             {
                 physicalFloorY = ShiroVRPointer.GetPhysicalFloorHeight();
             }
+            physicalFloorY = AlignFloor(physicalFloorY);   // the measured floor when seen (final fixes)
             wardOrigin.position = new Vector3(wardOrigin.position.x, physicalFloorY, wardOrigin.position.z);
             calculatedYaw = deltaYaw;
 
@@ -488,7 +574,7 @@ namespace ShiroMR
             float elevA = a.z > 0 ? a.z : 1.80f;
             Vector3 wardPosA = new Vector3(a.x, elevA, a.y);
             wardOrigin.position = physA - wardOrigin.rotation * wardPosA;
-            float physicalFloorY = physA.y - elevA;
+            float physicalFloorY = AlignFloor(physA.y - elevA);   // the measured floor when seen (final fixes)
             wardOrigin.position = new Vector3(wardOrigin.position.x, physicalFloorY, wardOrigin.position.z);
             calculatedYaw = deltaYaw;
 
@@ -527,6 +613,7 @@ namespace ShiroMR
             {
                 physicalFloorY = ShiroVRPointer.GetPhysicalFloorHeight();
             }
+            physicalFloorY = AlignFloor(physicalFloorY);   // the measured floor when seen (final fixes)
 
             float physAngle = Mathf.Atan2(physVec.x, physVec.z) * Mathf.Rad2Deg;
             float deltaYaw = physAngle - wardAngle;
@@ -611,6 +698,7 @@ namespace ShiroMR
             {
                 physicalFloorY = ShiroVRPointer.GetPhysicalFloorHeight();
             }
+            physicalFloorY = AlignFloor(physicalFloorY);   // the measured floor when seen (final fixes)
 
             Vector3 physDoorMid = (physLeftPost + physRightPost) / 2f;
             physDoorMid.y = physicalFloorY;
@@ -831,7 +919,7 @@ namespace ShiroMR
 
                         if (wardOrigin != null)
                         {
-                            wardOrigin.position = _nativeAnchorHost.transform.position;
+                            wardOrigin.position = _nativeAnchorHost.transform.position + Vector3.up * CorrectionFor(guid.ToString());
                             wardOrigin.rotation = _nativeAnchorHost.transform.rotation;
                         }
 
@@ -877,6 +965,7 @@ namespace ShiroMR
 
             wardOrigin.position = new Vector3(px, py, pz);
             wardOrigin.rotation = Quaternion.Euler(0, ry, 0);
+            if (_floorCorrectionFor == "local") { _floorCorrectionFor = null; _floorCorrection = 0f; }
             Debug.Log($"[SHIRO SPATIAL] Restored ward alignment for {wardId} from PlayerPrefs: Pos: {wardOrigin.position}, Yaw: {ry:F1} deg.");
             return true;
         }

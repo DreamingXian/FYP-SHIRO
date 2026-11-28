@@ -803,7 +803,7 @@ namespace ShiroMR
                 {
                     _isManuallyLocked = false;
                     _hasStationaryLock = false;
-                    detectedPersonPosition = new Vector3(placePos.x, 0, placePos.z);
+                    detectedPersonPosition = new Vector3(placePos.x, FloorY(), placePos.z);
                 }
                 else if (Accurate && !_isManuallyLocked)
                 {
@@ -811,7 +811,7 @@ namespace ShiroMR
                     // itself stands still for moves under 15 cm (GlideToTarget).
                     _lastStationaryWorldPos = placePos;
                     _hasStationaryLock = true;
-                    detectedPersonPosition = new Vector3(placePos.x, 0, placePos.z);
+                    detectedPersonPosition = new Vector3(placePos.x, FloorY(), placePos.z);
                 }
                 else // Bluetooth (about ±1 m), or placed by hand; STATIONARY, HAND_MOVEMENT, SETTLING
                 {
@@ -827,7 +827,7 @@ namespace ShiroMR
                         _lastStationaryWorldPos = placePos;
                     }
 
-                    detectedPersonPosition = new Vector3(_lastStationaryWorldPos.x, 0, _lastStationaryWorldPos.z);
+                    detectedPersonPosition = new Vector3(_lastStationaryWorldPos.x, FloorY(), _lastStationaryWorldPos.z);
                 }
 
                 if (_depthLinked) detectedPersonPosition = _depthLinkPos;
@@ -857,6 +857,20 @@ namespace ShiroMR
         /// Person linking result (8D). Linked / LinkedManual: the panel follows that person
         /// (floor position, world). Otherwise it uses the Bluetooth position as before.
         /// </summary>
+        /// <summary>
+        /// The floor the patient stands on (world y): the ward's floor when a ward is placed, else
+        /// the measured floor (final fixes: it was y 0, the headset's floor level, which can be
+        /// wrong; the floor circle then floated above the real floor).
+        /// </summary>
+        private static float FloorY()
+        {
+            var spatial = WardSpatialManager.Instance;
+            var tool = WardAlignmentTool.Instance;
+            return spatial != null && spatial.wardOrigin != null && tool != null && tool.isAligned
+                ? spatial.wardOrigin.position.y
+                : ShiroVRPointer.GetPhysicalFloorHeight();
+        }
+
         public void SetDepthLink(ShiroMR.Linking.LinkState state, Vector3 personFloorPos, string reason, float personHeight = 0f)
         {
             _depthLinkHeight = personHeight;
@@ -866,7 +880,7 @@ namespace ShiroMR
             _depthLinked = state == ShiroMR.Linking.LinkState.Linked || state == ShiroMR.Linking.LinkState.LinkedManual;
             if (_depthLinked)
             {
-                _depthLinkPos = new Vector3(personFloorPos.x, 0f, personFloorPos.z);
+                _depthLinkPos = new Vector3(personFloorPos.x, FloorY(), personFloorPos.z);
                 if (trackingState == PatientTrackingState.InTransit && !_isPanelDragging)
                 {
                     detectedPersonPosition = _depthLinkPos;
@@ -876,7 +890,7 @@ namespace ShiroMR
             else if (trackingState == PatientTrackingState.InTransit && HasIpsPosition && !_isManuallyLocked)
             {
                 // Back to the edge server's position (LiDAR, another headset, or Bluetooth)
-                detectedPersonPosition = new Vector3(_rawIpsWorldPos.x, 0f, _rawIpsWorldPos.z);
+                detectedPersonPosition = new Vector3(_rawIpsWorldPos.x, FloorY(), _rawIpsWorldPos.z);
                 _targetPosition = detectedPersonPosition;
             }
             EvaluatePersonDetection();
@@ -946,7 +960,7 @@ namespace ShiroMR
                 SetDepthLink(ShiroMR.Linking.LinkState.BleOnly, Vector3.zero, "back to automatic: waiting for the next update");
             else if (trackingState == PatientTrackingState.InTransit && HasIpsPosition)
             {
-                detectedPersonPosition = new Vector3(_rawIpsWorldPos.x, 0f, _rawIpsWorldPos.z);
+                detectedPersonPosition = new Vector3(_rawIpsWorldPos.x, FloorY(), _rawIpsWorldPos.z);
                 _targetPosition = detectedPersonPosition;
             }
             EvaluatePersonDetection();
@@ -960,7 +974,7 @@ namespace ShiroMR
         public void LockManualPosition(Vector3 worldPoint)
         {
             lockedManualPosition = worldPoint;
-            detectedPersonPosition = new Vector3(worldPoint.x, 0, worldPoint.z);
+            detectedPersonPosition = new Vector3(worldPoint.x, FloorY(), worldPoint.z);
             _targetPosition = detectedPersonPosition;
             _lastStationaryWorldPos = detectedPersonPosition;
             _hasStationaryLock = true;

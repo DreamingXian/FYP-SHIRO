@@ -47,7 +47,10 @@ namespace ShiroMR
         /// <summary>The depth view (points, objects, status line) is shown.</summary>
         public bool IsRunning { get; private set; }
         /// <summary>Depth sensing runs: for the view, or because person linking needs it.</summary>
-        public bool IsSensing => IsRunning || _sensingRequested;
+        public bool IsSensing => IsRunning || _sensingRequested || _floorRequested;
+        // Final fixes, floor: sensing also runs, without the view, until the real floor was
+        // measured once while a ward is aligned or being set up (ShiroFloor)
+        private bool _floorRequested;
         /// <summary>Raised after every detection update (five times per second while sensing).</summary>
         public event System.Action OnDetectionUpdated;
         /// <summary>Optional text added to an object's label (for example the linked patient).</summary>
@@ -174,6 +177,7 @@ namespace ShiroMR
             float dt = Time.unscaledDeltaTime;
             if (dt > 0f) _fps += (1f / dt - _fps) * 0.05f;
             HookTrackingEvents();
+            UpdateFloorRequest();
             if (!IsSensing) return;
 
             Camera cam = Camera.main;
@@ -262,7 +266,10 @@ namespace ShiroMR
                     _points.Add(new DepthPoint(p.x, p.y, p.z, r >= _topRow[c] - 1));
                 }
 
-            _floorY = _floor.Update(_points, ShiroVRPointer.GetPhysicalFloorHeight());
+            // The guess is the headset's own floor level; the measured floor goes to ShiroFloor,
+            // which the pointer, the ward alignment and the holograms stand on (final fixes)
+            _floorY = _floor.Update(_points, ShiroVRPointer.GetHeadsetFloorHeight());
+            if (_floor.Floor.HasValue) ShiroFloor.ReportSweep(_floor.Floor.Value);
 
             // This update and the previous one together; inside the ward's walls when aligned
             _combined.Clear();
@@ -290,7 +297,32 @@ namespace ShiroMR
                       $"Movement required: {(MovementRequired ? "ON" : "OFF (TEST: height only)")} · " +
                       $"floor {(_floor.Floor.HasValue ? $"measured y {_floorY:0.00} m" : $"NOT SEEN, guess y {_floorY:0.00} m (look at the floor)")}" +
                       $"{(_wardWalls ? $" · {_outsideWard} points outside the ward left out" : "")}" +
+                      $" · headset floor y {ShiroVRPointer.GetHeadsetFloorHeight():0.00} m" +
+                      FloorCorrectionText() +
                       RestartText());
+        }
+
+        private static string FloorCorrectionText()
+        {
+            var spatial = WardSpatialManager.Instance;
+            return spatial != null && Mathf.Abs(spatial.FloorCorrection) > 0.001f
+                ? $"\nWard floor corrected by {spatial.FloorCorrection:+0.00;-0.00} m to the measured floor"
+                : "";
+        }
+
+        /// <summary>
+        /// Final fixes, floor: while a ward is aligned or being set up and the real floor has not
+        /// been measured yet, depth sensing runs (without the view) until it has.
+        /// </summary>
+        private void UpdateFloorRequest()
+        {
+            var tool = WardAlignmentTool.Instance;
+            bool settingUp = tool != null && tool.currentStep != AlignmentStep.Idle && tool.currentStep != AlignmentStep.Completed;
+            bool want = !ShiroFloor.Measured.HasValue && tool != null && (tool.isAligned || settingUp);
+            if (want == _floorRequested) return;
+            bool wasSensing = IsSensing;
+            _floorRequested = want;
+            SensingChanged(wasSensing);
         }
 
         private string RestartText()
@@ -574,10 +606,15 @@ namespace ShiroMR
             }
         }
 
-        private void OnHeadsetOn() => RestartDetection("headset put on");
-        private void OnHeadsetOff() => RestartDetection("headset taken off");
-        private void OnTrackingLost() => RestartDetection("tracking lost");
-        private void OnTrackingBack() => RestartDetection("tracking back");
+        // Final fixes, floor: nothing is measured while the headset is off the head or has lost
+        // tracking (seen on 28 Nov: lying on the desk it measured the desk, and the ward's floor
+        // correction followed the wandering anchor). Measured afresh once it is back on.
+        private bool _headsetOff, _trackingLost;
+        private void PauseFloor() => ShiroFloor.Paused = _headsetOff || _trackingLost;
+        private void OnHeadsetOn() { _headsetOff = false; PauseFloor(); RestartDetection("headset put on"); }
+        private void OnHeadsetOff() { _headsetOff = true; PauseFloor(); RestartDetection("headset taken off"); }
+        private void OnTrackingLost() { _trackingLost = true; PauseFloor(); RestartDetection("tracking lost"); }
+        private void OnTrackingBack() { _trackingLost = false; PauseFloor(); RestartDetection("tracking back"); }
         private void OnRecentred() => RestartDetection("view recentred");
 
         private void OnApplicationPause(bool paused)
@@ -589,6 +626,7 @@ namespace ShiroMR
         {
             _detector.Restart(reason);
             _floor.Reset();
+            ShiroFloor.Forget();   // the tracking space may have shifted: measure the floor again
             _previous.Clear();
             _sweepRow = -1;
             _restartNote = reason;

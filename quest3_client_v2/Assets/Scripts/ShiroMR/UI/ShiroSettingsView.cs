@@ -62,6 +62,7 @@ namespace ShiroMR.UI
         private readonly TextMeshProUGUI[] _stepTexts = new TextMeshProUGUI[4];
         private ShiroButton _sideBtn, _saveBtn, _startBtn, _findBtn;
         private string _setupMsg;
+        private string _floorNote;   // the last floor correction note shown (final fixes)
         private Color _setupMsgColour;
         private float _calibratedAt = -1f, _savedAt = -1f;
 
@@ -169,7 +170,19 @@ namespace ShiroMR.UI
             tool.OnAlignmentMessage += HandleToolMessage;
             tool.OnDoorAligned += HandleDoorAligned;
             tool.OnAnchorSaved += HandleAnchorSaved;
+            if (WardSpatialManager.Instance != null) WardSpatialManager.Instance.OnFloorCorrected += HandleFloorCorrected;
             _subscribed = true;
+        }
+
+        // Final fixes, floor: the ward was moved to the real floor the depth sensor measured
+        private void HandleFloorCorrected(string note)
+        {
+            if (string.IsNullOrEmpty(note)) return;
+            string msg = _setupMsg;
+            if (!string.IsNullOrEmpty(_floorNote) && !string.IsNullOrEmpty(msg)) msg = msg.Replace(" " + _floorNote, "").Replace(_floorNote, "");
+            _floorNote = note;
+            _setupMsg = string.IsNullOrEmpty(msg) || msg == "Saving…" ? note : msg + " " + note;
+            _setupMsgColour = ShiroTheme.OkText;
         }
 
         // ----- Main -----
