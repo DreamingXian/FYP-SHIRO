@@ -684,6 +684,11 @@
     const offlineActionEl = document.getElementById('live-map-offline-actions');
     if (offlineActionEl) offlineActionEl.style.display = tagId && pos && isPosOffline(pos, now) ? 'block' : 'none';
 
+    // Activity from the wristband (V5.5: walking from the step rhythm with the arm hanging)
+    const ACTIVITY_TEXT = { STATIONARY: 'Still', HAND_MOVEMENT: 'Moving hands', WALKING: 'Walking', FALL_EMERGENCY: 'FALL' };
+    const activity = vitals.motion || (pos && pos.motion_state);
+    setText('live-map-val-activity', activity ? (ACTIVITY_TEXT[activity] || String(activity).toLowerCase()) : '--');
+
     // Technician details
     setText('live-map-val-coords', pos && pos.x !== undefined ? `(${pos.x.toFixed(2)} m, ${pos.y.toFixed(2)} m), ${pos.source || 'BLE'}` : '--');
     setText('live-map-val-confidence', pos ? String(pos.motion_state || '--').toLowerCase() : '--');
