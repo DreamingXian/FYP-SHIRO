@@ -73,7 +73,82 @@ internal static class SceneTests
         run("scene: a pushed rack, then looked away from and back at for 3 minutes: green until 2 minutes after its last step", PushedRackRemembered);
         run("scene: a rack standing 14 cm in front of a wall pulled 0.5 m toward the wearer becomes a person candidate", RackFromWallTowardWearer);
         run("scene: a person with their back to a wall walks toward the wearer (wall top out of view) and becomes a person candidate", PersonFromWallTowardWearer);
+        run("scene (final fixes 2): a person walking fast (1.6 m/s) back and forth stays one object: no second green line", () => FastWalker(false));
+        run("scene (final fixes 2): a fast walker hidden for an update is found again as the same object", () => FastWalker(true));
+        run("scene (final fixes 2): a person out of view for 0.8 s is not shown meanwhile, then found again 0.8 m on as the same object", OutOfViewForAMoment);
         return list;
+    }
+
+    // ----- Final fixes 2: fast walking -----
+
+    /// <summary>The ids of the green objects seen during the walk (at most one person may be green).</summary>
+    private static void FastWalker(bool missOne)
+    {
+        var sim = new Sim(21);
+        Room(sim);
+        var d = new PersonDetector();
+        sim.CamX = 0f; sim.CamZ = 0.5f; sim.Yaw = 0f; sim.Pitch = -0.15f;
+        float t = 0f, px = -1.5f, dir = 1f;
+        var greenIds = new HashSet<int>();
+        int hiddenAt = missOne ? 27 : -1;
+        for (int i = 0; i < 60; i++, t += 0.2f)
+        {
+            bool fast = i >= 15;                         // 3 s at 0.6 m/s first (it becomes green)
+            px += dir * (fast ? 0.32f : 0.12f);          // then 1.6 m/s
+            if (px > 2.0f) { px = 2.0f; dir = -1f; }
+            if (px < -1.6f) { px = -1.6f; dir = 1f; }
+            sim.Moving = i == hiddenAt ? new List<Shape>() : Person(px, 3.0f, 1.70f);
+            sim.Step(d, t);
+            foreach (var tr in d.Tracks)
+                if (tr.Kind == TrackKind.PersonCandidate && tr.Fresh) greenIds.Add(tr.Id);
+        }
+        True(greenIds.Count == 1, $"one green object during the walk, not {greenIds.Count} " + Dump(d));
+        bool atPerson = false;
+        foreach (var tr in d.Tracks)
+            if (tr.Kind == TrackKind.PersonCandidate && tr.Fresh &&
+                Math.Abs(tr.LiveX - px) < 0.35f && Math.Abs(tr.LiveZ - 3.0f) < 0.35f) atPerson = true;
+        True(atPerson, $"the green line is at the person (x {px:0.00}) " + Dump(d));
+    }
+
+    private static void OutOfViewForAMoment()
+    {
+        var sim = new Sim(22);
+        Room(sim);
+        var d = new PersonDetector();
+        sim.CamX = 0f; sim.CamZ = 0.5f; sim.Yaw = 0f; sim.Pitch = -0.15f;
+        float t = 0f, px = -1.5f;
+        int id = -1;
+        for (int i = 0; i < 20; i++, t += 0.2f)
+        {
+            px += 0.12f;
+            sim.Moving = Person(px, 3.0f, 1.70f);
+            sim.Step(d, t);
+        }
+        foreach (var tr in d.Tracks) if (tr.Kind == TrackKind.PersonCandidate) id = tr.Id;
+        True(id >= 0, "the walking person became green " + Dump(d));
+
+        // Out of view (behind a curtain) for 4 updates: the sweep before still shows them once
+        for (int i = 0; i < 4; i++, t += 0.2f)
+        {
+            px += 0.2f;
+            sim.Moving = new List<Shape>();
+            sim.Step(d, t);
+        }
+        foreach (var tr in d.Tracks)
+            True(!(tr.Kind == TrackKind.PersonCandidate && tr.Fresh), $"nobody green is shown while out of view " + Dump(d));
+        bool kept = false;
+        foreach (var tr in d.Tracks) if (tr.Id == id) kept = true;
+        True(kept, "the person is still followed (to be found again) " + Dump(d));
+
+        // Seen again farther on
+        sim.Moving = Person(px, 3.0f, 1.70f);
+        sim.Step(d, t); t += 0.2f;
+        sim.Step(d, t);
+        Track found = null;
+        foreach (var tr in d.Tracks) if (tr.Id == id) found = tr;
+        True(found != null && found.Fresh && found.Kind == TrackKind.PersonCandidate,
+             "found again as the same green object " + Dump(d));
+        True(Math.Abs(found.LiveX - px) < 0.3f, $"at the person (x {px:0.00}) " + Dump(d));
     }
 
     // ----- Scenarios -----
