@@ -28,6 +28,11 @@ namespace ShiroMR
         public string targetWardId = "";
         public bool autoConnectOnStart = true;
 
+        /// <summary>Where the last server address set on the headset is kept (it outlives
+        /// a restart of the app; ShiroMRManager reads it too, so the scene's address never
+        /// replaces it).</summary>
+        public const string ServerIpPrefKey = "Shiro_ServerIp";
+
         /// <summary>True when a ward has been chosen. No ward is assumed.</summary>
         public bool HasWard => !string.IsNullOrEmpty(targetWardId);
 
@@ -108,7 +113,7 @@ namespace ShiroMR
             targetWardId = PlayerPrefs.GetString("Shiro_ActiveWardId", targetWardId);
 
             // Restore last configured server IP if available (persists between sessions)
-            serverIp = PlayerPrefs.GetString("Shiro_ServerIp", serverIp);
+            serverIp = PlayerPrefs.GetString(ServerIpPrefKey, serverIp);
 
             _headsetToken = PlayerPrefs.GetString(TokenPrefKey, "");
             PairingMessage = IsPaired ? "Paired with the edge server." : NotPairedMessage;
@@ -260,7 +265,7 @@ namespace ShiroMR
         {
             if (string.IsNullOrEmpty(newIp)) return;
             serverIp = newIp.Trim();
-            PlayerPrefs.SetString("Shiro_ServerIp", serverIp);
+            PlayerPrefs.SetString(ServerIpPrefKey, serverIp);
             PlayerPrefs.Save();
             if (ShiroMRManager.Instance != null) ShiroMRManager.Instance.serverIp = serverIp;
             Debug.Log($"[SHIRO NET] Server IP switched to: {serverIp}. Reconnecting...");
@@ -367,7 +372,7 @@ namespace ShiroMR
                 {
                     Debug.Log($"[SHIRO NET] Auto-discovered active Edge Server at {ip} (was {serverIp}). Saving to PlayerPrefs...");
                     serverIp = ip;
-                    PlayerPrefs.SetString("Shiro_ServerIp", serverIp);
+                    PlayerPrefs.SetString(ServerIpPrefKey, serverIp);
                     PlayerPrefs.Save();
                     if (ShiroMRManager.Instance != null) ShiroMRManager.Instance.serverIp = serverIp;
                 }

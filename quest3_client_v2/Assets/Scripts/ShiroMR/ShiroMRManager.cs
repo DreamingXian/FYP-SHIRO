@@ -208,6 +208,11 @@ namespace ShiroMR
             // Sync configured Inspector settings down to Network Manager
             if (networkManager != null)
             {
+                // Final fixes 2: the address last set on the headset (saved by the network
+                // manager) wins over the one in the scene, whichever Awake runs first; the
+                // scene's address is only the first-run default
+                string savedIp = PlayerPrefs.GetString(ShiroNetworkManager.ServerIpPrefKey, "");
+                if (!string.IsNullOrEmpty(savedIp)) serverIp = savedIp;
                 networkManager.serverIp = serverIp;
                 networkManager.serverPort = serverPort;
                 if (!string.IsNullOrEmpty(networkManager.targetWardId))
