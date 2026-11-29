@@ -68,6 +68,21 @@ async function getActiveBindings() {
 }
 
 /**
+ * The bed of each bound wristband's patient (for the LiDAR linker's bed rule):
+ * [{ device_id, ward_id, bed_id }], only patients with a bed.
+ */
+async function getAssignedBedsOfWristbands() {
+  const pool = getPool();
+  const [rows] = await pool.query(`
+    SELECT pb.device_id, p.assigned_ward_id AS ward_id, p.assigned_bed_id AS bed_id
+    FROM patient_bindings pb
+    JOIN patients p ON pb.patient_id = p.patient_id
+    WHERE pb.status = 'ACTIVE' AND p.assigned_ward_id IS NOT NULL AND p.assigned_bed_id IS NOT NULL
+  `);
+  return rows;
+}
+
+/**
  * Retrieves lists of admitted patients and wristbands that are NOT yet paired.
  * Results are sorted strictly newest-first (most recently registered first).
  */
@@ -351,6 +366,7 @@ async function getBindingHistory({ patientId = null, deviceId = null, limit = HI
 module.exports = {
   getActiveBindings,
   getUnpairedCandidates,
+  getAssignedBedsOfWristbands,
   bindPatientWristband,
   unbindPatientWristband,
   getBindingHistory,

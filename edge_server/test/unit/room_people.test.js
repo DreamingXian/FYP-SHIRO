@@ -152,16 +152,28 @@ describe('linking people to wristbands, by position only', () => {
     assert.deepEqual(res.positions.map(p => p.tagId), ['TAG-1'], 'the nearer wristband gets the person');
   });
 
-  test('a link ends when Bluetooth stays more than 2.5 m away for 5 s', () => {
+  test('a link ends when Bluetooth stays more than 2.5 m away for 5 s with someone else where it is', () => {
+    const l = createLidarLinker();
+    const people = () => [{ key: 'A#1', x: 0.4, y: 0.4 }, { key: 'A#2', x: 2.0, y: 3.0 }];
+    run(l, 0, 2000, people, (t) => [ble('TAG-1', 0.8, 0.8, t)]);
+    assert.equal(l.linkOf('TAG-1'), 'A#1');
+    // Bluetooth 3.4 m away from t = 2 s: its 5 s average passes 2.5 m after about 4 s, then 5 s more
+    run(l, 2000, 8000, people, (t) => [ble('TAG-1', 2.2, 3.3, t)]);
+    assert.equal(l.linkOf('TAG-1'), 'A#1', 'still linked at 10 s');
+    run(l, 10000, 2000, people, (t) => [ble('TAG-1', 2.2, 3.3, t)]);
+    assert.notEqual(l.linkOf('TAG-1'), 'A#1', 'ended by 12 s');
+    // ... and linked to the person the wristband is on
+    run(l, 12000, 2000, people, (t) => [ble('TAG-1', 2.2, 3.3, t)]);
+    assert.equal(l.linkOf('TAG-1'), 'A#2');
+  });
+
+  test('final fixes 2: Bluetooth far but nobody there (the wristband on a table): the link stays', () => {
     const l = createLidarLinker();
     const people = () => [{ key: 'A#1', x: 0.4, y: 0.4 }];
     run(l, 0, 2000, people, (t) => [ble('TAG-1', 0.8, 0.8, t)]);
-    // Bluetooth 3.4 m away from t = 2 s: its 5 s average passes 2.5 m after about 4 s, then 5 s more
-    let out = run(l, 2000, 8000, people, (t) => [ble('TAG-1', 2.2, 3.3, t)]);
-    assert.equal(l.linkOf('TAG-1'), 'A#1', 'still linked at 10 s');
-    out = run(l, 10000, 2000, people, (t) => [ble('TAG-1', 2.2, 3.3, t)]);
-    assert.equal(l.linkOf('TAG-1'), null, 'ended by 12 s');
-    assert.deepEqual(out.positions, []);
+    const out = run(l, 2000, 60000, people, (t) => [ble('TAG-1', 2.2, 3.3, t)]);
+    assert.equal(l.linkOf('TAG-1'), 'A#1');
+    assert.deepEqual(out.positions.map(p => [p.key, p.held]), [['A#1', false]]);
   });
 
   test('lost at the bed: held as lying in bed for as long as Bluetooth stays; a person who appears there is them again', () => {
@@ -255,27 +267,83 @@ describe('linking people to wristbands, by position only', () => {
     assert.equal(farOff.linkOf('TAG-1'), null, '0.99 m away');
   });
 
-  test('lost away from a bed: held for 10 s, then Bluetooth; a held position also ends when Bluetooth leaves', () => {
+  test('final fixes 2: lost away from a bed (sitting still): held with no time limit, whatever Bluetooth says', () => {
     const l = createLidarLinker();
-    const band = (t) => [ble('TAG-1', 0.6, 2.9, t)];
-    run(l, 0, 2000, (t) => [{ key: 'A#1', x: 0.5, y: 2.5, last_at: t }], band, [BED]);
-    let out = run(l, 2000, 9000, () => [], band, [BED]);
-    assert.deepEqual(out.positions.map(p => [p.held, p.in_bed]), [[true, false]]);
-    out = run(l, 11000, 1500, () => [], band, [BED]);
-    assert.deepEqual(out.positions, []);
-
-    const b = createLidarLinker();
-    run(b, 0, 2000, (t) => [{ key: 'A#1', x: 1.1, y: 1.0, last_at: t }], (t) => [ble('TAG-1', 1.4, 1.2, t)], [BED]);
-    out = run(b, 2000, 3000, () => [], (t) => [ble('TAG-1', 1.4, 1.2, t)], [BED]);
-    assert.equal(out.positions[0].in_bed, true);
-    out = run(b, 5000, 11000, () => [], (t) => [ble('TAG-1', 0.4, 3.3, t)], [BED]);   // Bluetooth 2.4 m away
-    assert.deepEqual(out.positions, [], 'Bluetooth left the bed');
+    run(l, 0, 2000, (t) => [{ key: 'A#1', x: 0.5, y: 2.5, last_at: t }], (t) => [ble('TAG-1', 0.6, 2.9, t)], [BED]);
+    let out = run(l, 2000, 60000, () => [], (t) => [ble('TAG-1', 0.6, 2.9, t)], [BED]);
+    assert.deepEqual(out.positions.map(p => [p.held, p.in_bed, p.x, p.y]), [[true, false, 0.5, 2.5]]);
+    out = run(l, 62000, 30000, () => [], (t) => [ble('TAG-1', 2.0, 0.4, t)], [BED]);   // Bluetooth 2.6 m away
+    assert.deepEqual(out.positions.map(p => [p.held, p.in_bed]), [[true, false]], 'still held');
+    // They move again: a new person at the held position is them
+    run(l, 92000, 500, (t) => [{ key: 'A#2', x: 0.6, y: 2.6, first_at: 92000, last_at: t }], (t) => [ble('TAG-1', 2.0, 0.4, t)], [BED]);
+    assert.equal(l.linkOf('TAG-1'), 'A#2');
   });
 
-  test('a wristband no longer heard in the ward loses its LiDAR position at once', () => {
+  test('final fixes 2: lying in bed is held whatever Bluetooth says (the body moves its estimate)', () => {
+    const b = createLidarLinker();
+    run(b, 0, 2000, (t) => [{ key: 'A#1', x: 1.1, y: 1.0, last_at: t }], (t) => [ble('TAG-1', 1.4, 1.2, t)], [BED]);
+    let out = run(b, 2000, 3000, () => [], (t) => [ble('TAG-1', 1.4, 1.2, t)], [BED]);
+    assert.equal(out.positions[0].in_bed, true);
+    out = run(b, 5000, 120000, () => [], (t) => [ble('TAG-1', 0.4, 3.3, t)], [BED]);   // Bluetooth 2.4 m away
+    assert.deepEqual(out.positions.map(p => [p.held, p.in_bed, p.x, p.y]), [[true, true, 1.1, 1.0]]);
+    // A new person near the Bluetooth position is not taken for the patient in bed
+    out = run(b, 125000, 5000, (t) => [{ key: 'A#2', x: 0.4, y: 3.2, first_at: 125000, first_x: 0.4, first_y: 3.2, last_at: t }],
+      (t) => [ble('TAG-1', 0.4, 3.3, t)], [BED]);
+    assert.equal(b.linkOf('TAG-1'), null);
+    assert.equal(out.positions.find(p => p.tagId === 'TAG-1').in_bed, true);
+  });
+
+  test('final fixes 2: held away from a bed, Bluetooth moved on with a new person: linked to them', () => {
+    const l = createLidarLinker();
+    run(l, 0, 2000, (t) => [{ key: 'A#1', x: 0.5, y: 2.5, last_at: t }], (t) => [ble('TAG-1', 0.6, 2.9, t)], [BED]);
+    run(l, 2000, 3000, () => [], (t) => [ble('TAG-1', 0.6, 2.9, t)], [BED]);
+    // Unseen, the patient walked 2.8 m on, wearing the wristband
+    const walkedOn = (t) => [{ key: 'A#3', x: 2.6, y: 1.0, first_at: 5000, first_x: 2.6, first_y: 1.0, last_at: t }];
+    run(l, 5000, 8000, walkedOn, (t) => [ble('TAG-1', 2.5, 1.2, t)], [BED]);
+    assert.equal(l.linkOf('TAG-1'), 'A#3');
+  });
+
+  test('final fixes 2: held away from a bed, the wristband on the table: a nurse walking up to it is not linked', () => {
+    const l = createLidarLinker();
+    const table = (t) => [ble('TAG-1', 0.6, 2.9, t)];
+    run(l, 0, 2000, (t) => [{ key: 'A#1', x: 0.5, y: 2.5, last_at: t }], table, [BED]);
+    run(l, 2000, 3000, () => [], table, [BED]);
+    const nurse = (t) => [{ key: 'A#4', x: 1.0, y: 3.3, first_at: 5000, first_x: 1.9, first_y: 3.0, last_at: t }];
+    const out = run(l, 5000, 20000, nurse, table, [BED]);
+    assert.equal(l.linkOf('TAG-1'), null);
+    assert.deepEqual(out.positions.map(p => [p.held, p.x, p.y]), [[true, 0.5, 2.5]]);
+  });
+
+  test('final fixes 2: a wristband not heard keeps its LiDAR position, up to 30 min', () => {
     const l = createLidarLinker();
     run(l, 0, 2000, () => [{ key: 'A#1', x: 1, y: 1 }], (t) => [ble('TAG-1', 1.2, 1.2, t)]);
-    const out = l.update({ t: 2000, people: [{ key: 'A#1', x: 1, y: 1 }], wristbands: [] });
+    let out = run(l, 2000, 60000, () => [{ key: 'A#1', x: 1.5, y: 1 }], () => []);
+    assert.deepEqual(out.ended, []);
+    assert.deepEqual(out.positions.map(p => [p.key, p.x]), [['A#1', 1.5]], 'followed while not heard');
+    out = l.update({ t: 2000 + 1800000, people: [{ key: 'A#1', x: 1, y: 1 }], wristbands: [] });
+    assert.deepEqual(out.ended, ['TAG-1']);
+    assert.deepEqual(out.positions, []);
+
+    // Lying in bed on the wristband: a packet gets through now and then (one every 10 s,
+    // anywhere in the room): held, with no time limit
+    const b = createLidarLinker();
+    run(b, 0, 2000, (t) => [{ key: 'A#1', x: 1.1, y: 1.0, last_at: t }], (t) => [ble('TAG-1', 1.4, 1.2, t)], [BED]);
+    const blocked = (t) => (t % 10000 < 300 ? [ble('TAG-1', 0.3 + (t % 70000) / 30000, 3.2, t)] : []);
+    out = run(b, 2000, 3600000, () => [], blocked, [BED]);
+    assert.deepEqual(out.positions.map(p => [p.held, p.in_bed, p.x, p.y]), [[true, true, 1.1, 1.0]], 'an hour later');
+    // Heard again: still held; getting up is them again
+    run(b, 3602000, 2000, () => [], (t) => [ble('TAG-1', 1.4, 1.2, t)], [BED]);
+    run(b, 3604000, 500, (t) => [{ key: 'A#2', x: 1.0, y: 1.1, first_at: 3604000, last_at: t }], (t) => [ble('TAG-1', 1.4, 1.2, t)], [BED]);
+    assert.equal(b.linkOf('TAG-1'), 'A#2');
+  });
+
+  test('final fixes 2b: held in bed, the wristband switched off (silent for 60 s): the hold ends', () => {
+    const b = createLidarLinker();
+    run(b, 0, 2000, (t) => [{ key: 'A#1', x: 1.1, y: 1.0, last_at: t }], (t) => [ble('TAG-1', 1.4, 1.2, t)], [BED]);
+    run(b, 2000, 3000, () => [], (t) => [ble('TAG-1', 1.4, 1.2, t)], [BED]);
+    let out = run(b, 5000, 59000, () => [], () => [], [BED]);
+    assert.deepEqual(out.positions.map(p => p.in_bed), [true], 'not before 60 s');
+    out = b.update({ t: 5000 + 60000, people: [], wristbands: [], beds: [BED] });
     assert.deepEqual(out.ended, ['TAG-1']);
     assert.deepEqual(out.positions, []);
   });
@@ -349,7 +417,7 @@ describe('the live service', () => {
     };
   }
 
-  test('links the person, gives the IPS their position, and sends the people at most 5 times a second', async () => {
+  test('links the person, gives the IPS their position, and sends the people at most 10 times a second', async () => {
     const t = setup();
     await t.turns(25);
     assert.ok(t.applied.length > 0, 'a LiDAR position was given');
@@ -359,9 +427,9 @@ describe('the live service', () => {
     assert.equal(last.held, false);
     assert.ok(near(last, { x: 0.8, y: 2.3 }, 0.1), JSON.stringify(last));
     const people = t.messages.filter(m => m.type === 'ROOM_PEOPLE');
-    assert.ok(people.length >= 10 && people.length <= 13, `${people.length} messages in 2.5 s: at most 5 a second`);
+    assert.ok(people.length >= 20 && people.length <= 26, `${people.length} messages in 2.5 s: at most 10 a second`);
     for (let i = 1; i < people.length; i++) {
-      if (people[i].people.length === people[i - 1].people.length) assert.ok(people[i].at - people[i - 1].at >= 200);
+      if (people[i].people.length === people[i - 1].people.length) assert.ok(people[i].at - people[i - 1].at >= 100);
     }
     assert.equal(people[people.length - 1].people[0].tag_id, 'TAG-1');
     assert.deepEqual(t.service.peopleOfWard('WARD-005').people.map(p => p.tag_id), ['TAG-1']);

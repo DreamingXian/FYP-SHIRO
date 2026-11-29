@@ -1,6 +1,6 @@
 /*
  * =========================================================================================
- *   SHIRO Wristband Tag - Physiological & Kinematic Telemetry Node (V5.3 - Protocol 2)
+ *   SHIRO Wristband Tag - Physiological & Kinematic Telemetry Node (V5.7 - Protocol 2)
  *   Hardware: Seeed Studio XIAO ESP32-C6
  *   Sensors:  HW-605 (MAX30102 PPG) + MPU-6050 (6-DOF IMU) via I2C (SDA: D4, SCL: D5)
  *   Battery:  100k/100k Divider on BAT+ to D0
@@ -12,11 +12,33 @@
  *   Serial log (USB, 115200): a [BROADCAST] line 5 times a second, and from V5.2 a
  *   [FALL CHECK] line for every drop-like event, saying how it ended and why.
  *   V5.3: 1 Hz live mode lasts 120 s (was 60 s), on a request and after a fall.
+ *   V5.4 (final fixes): the accelerometer fills its own FIFO at 50 Hz, so a pause of the
+ *   loop no longer loses samples (the 496 ms gap of bench finding 22); walking is found
+ *   from the step rhythm (motion_classifier.h, F-3); live mode takes a length
+ *   ("ACTIVE:<seconds>", 30-600) and can be stopped ("PASSIVE"); every [FALL CHECK] line
+ *   and a [MOTION] line once a second give the direction of gravity on the sensor's axes
+ *   (for the forearm-orientation rule).
+ *   V5.5 (final fixes C1 and F-3, from the bench recording of 28 Nov 2026): a fall needs
+ *   only one sample below 0.6 g before the impact (falls from kneeling were below 0.5 g
+ *   for 20-80 ms), and the forearm must then lie flat and have turned at least 50 degrees
+ *   (fall_detector.h, phase 4); walking also needs the forearm hanging, and the step
+ *   rhythm is the strongest repeat at 0.36-1.3 s (motion_classifier.h).
+ *   V5.6 (final fixes, 29 Nov 2026): the battery level no longer jumps when the cable is
+ *   plugged in or pulled (battery_gauge.h): the charger's rise is taken off, and the level
+ *   moves one way at most 1 % a minute. A [BATTERY] line every 10 s gives its numbers.
+ *   V5.7 (final fixes, 29 Nov 2026): the pulse sensor (HW-605) was checked only at start-up;
+ *   one that did not answer then stayed "PPG FAULT" until a restart. It is now set up
+ *   again every 5 s while in fault, and a sensor that stops delivering samples for 3 s
+ *   while awake goes to fault (and so is retried). The battery level is kept in flash and
+ *   a restart shows the lower of it and the voltage's (a restart just after charging
+ *   showed 48 % for a battery at 39 %); while charging it rises at most 1 % per 3 minutes.
  *
  *   Files in this sketch folder:
  *     fall_detector.h  - fall state machine, its fall-check report and its self-test
  *     shiro_packet.h   - telemetry packet (identical copy in shiro_anchor_node)
  *     vitals_filter.h  - accepted vitals range and beat smoothing
+ *     motion_classifier.h - motion state from the step rhythm and the forearm (V5.4, V5.5)
+ *     battery_gauge.h  - battery level from the voltage, charging and its settling (V5.6)
  *   The wristband and ALL anchors must run the same protocol version: flash them together.
  * =========================================================================================
  */
@@ -33,6 +55,9 @@
 #include "shiro_packet.h"
 #include "vitals_filter.h"
 #include "pulse_estimator.h"
+#include "motion_classifier.h"
+#include "battery_gauge.h"
+#include <Preferences.h>
 
 // Set to 1 for bench testing only: a firm shake (>= 1.8 g) then starts 1 Hz active
 // mode without the dashboard. Must be 0 on a wristband worn by a patient.
@@ -54,12 +79,30 @@
 #define MPU_ADDR 0x68
 
 // MPU-6050 registers and scaling
+#define MPU_REG_SMPLRT_DIV   0x19
+#define MPU_REG_CONFIG       0x1A
 #define MPU_REG_ACCEL_CONFIG 0x1C
+#define MPU_REG_FIFO_EN      0x23
+#define MPU_REG_USER_CTRL    0x6A
+#define MPU_REG_FIFO_COUNTH  0x72
+#define MPU_REG_FIFO_R_W     0x74
 #define MPU_REG_ACCEL_XOUT_H 0x3B
 #define MPU_REG_PWR_MGMT_1   0x6B
 #define MPU_REG_WHO_AM_I     0x75
 #define MPU_ACCEL_RANGE_16G  0x18       // AFS_SEL = 3
 const float MPU_LSB_PER_G = 2048.0f;    // sensitivity at +/-16 g
+
+// V5.4: one accelerometer sample from the sensor's FIFO (see readMpuFifo)
+struct ImuSample { float ax, ay, az, g; };
+bool imuFifo = false;
+const int IMU_BATCH_MAX = 40;          // read at most 0.8 s of samples per pass
+unsigned long lastImuSampleMs = 0;     // time given to the newest sample (20 ms apart)
+uint16_t imuFifoOverflows = 0;
+// Bench build: 1 prints every accelerometer sample as a [RAW] line (for tuning on a computer;
+// used for the recording of 28 Nov 2026). Off in the normal firmware.
+#ifndef BENCH_RAW_LOG
+#define BENCH_RAW_LOG 0
+#endif
 // The default +/-2 g range clips each axis at 2 g, so a 2.5 g impact could not
 // be measured at all. In the bench tests of 14 Nov 2026 the +/-8 g range still
 // clipped: most recorded impacts sat on its ceiling values (8.0, 11.3, 13.9 g).
@@ -73,6 +116,13 @@ const float VOLTAGE_DIVIDER_RATIO = 2.0f; // Halved by 100k:100k divider
 MAX30105 particleSensor;
 bool maxReady = false;
 const uint8_t PPG_LED_CURRENT = 0x24;   // red and infrared LED current, about 7 mA
+// V5.7: a pulse sensor in fault is set up again every 5 s; one that is awake but delivers
+// no sample for 3 s (lost its power or its wires for a moment) goes to fault
+unsigned long lastPpgRetry = 0;
+unsigned long lastPpgSampleMs = 0;
+bool ppgWasAwake = false;
+const unsigned long PPG_RETRY_INTERVAL_MS = 5000;
+const unsigned long PPG_SILENT_FAULT_MS = 3000;
 
 // Raw pulse-signal recorder (see SHIRO_PPG_RECORDER above)
 bool ppgRecording = false;
@@ -146,6 +196,19 @@ const unsigned long ACTIVE_STREAM_TIMEOUT  = 120000; // 120 s of 1 Hz streaming 
 // Kinematic Vector & Motion Classifier
 float currentG = 1.0f;
 const char* currentMotion = "STATIONARY";
+MotionClassifier motionClassifier;   // V5.4: step rhythm over 2.5 s (motion_classifier.h)
+
+const char* motionStateName(MotionState s) {
+  return s == MOTION_STATE_WALKING ? "WALKING" : s == MOTION_STATE_HAND_MOVEMENT ? "HAND_MOVEMENT" : "STATIONARY";
+}
+
+// Direction of gravity on the sensor's axes: the acceleration averaged over about 0.4 s
+// (V5.4, for the forearm-orientation rule). After a fall the arm lies on the floor; after
+// an arm dropped while standing it hangs down: gravity falls on different axes.
+float gravX = 0.0f, gravY = 0.0f, gravZ = 1.0f;
+
+// Kept for reference only (V5.3): the 10-sample rule that F-3 replaced. Not used.
+#if 0
 const int MOTION_WINDOW_SIZE = 10;
 float gHistory[MOTION_WINDOW_SIZE];
 int gHistorySpot = 0;
@@ -193,58 +256,74 @@ const char* classifyWristbandMotion(float g) {
   }
   return "STATIONARY";
 }
+#endif
 
 // -----------------------------------------------------------------------------
-// Battery Sensing & Charging Logic (Zero-Solder Detection)
+// Battery Sensing & Charging Logic (V5.6: battery_gauge.h)
 // -----------------------------------------------------------------------------
+// The level comes from BatteryGauge: the median and average of the readings, the
+// charger's rise taken off while charging, and a level that moves one way only, at most
+// 1 % a minute. Charging: the USB cable to a PC, or the voltage's step up on a charger.
+BatteryGauge batteryGauge;
 int currentBatteryPct = 100;
 float currentVBat = 4.2f;
 bool isCharging = false;
 unsigned long lastBatteryCheckTime = 0;
 const unsigned long BATTERY_CHECK_INTERVAL = 1000;
-
-float vBatHistory[6] = {4.2, 4.2, 4.2, 4.2, 4.2, 4.2};
-int vBatHistoryIndex = 0;
+unsigned long lastBatteryLine = 0;
+const unsigned long BATTERY_LINE_INTERVAL = 10000;
 
 float readBatteryVoltage() {
   uint32_t rawMvSum = 0;
-  const int SAMPLES = 8;
+  const int SAMPLES = 16;
   for (int i = 0; i < SAMPLES; i++) {
     rawMvSum += analogReadMilliVolts(BATTERY_ADC_PIN);
-    delay(2);
+    delayMicroseconds(500);
   }
   float vPin = (rawMvSum / (float)SAMPLES) / 1000.0f;
   float vBat = vPin * VOLTAGE_DIVIDER_RATIO;
   return vBat;
 }
 
-int calculateBatteryPercentage(float vBat) {
-  if (vBat >= 4.18f) return 100;
-  if (vBat <= 3.30f) return 0;
+// V5.7: the level shown is kept in flash (when it changes, from 15 s after start), so a
+// restart does not show the voltage's level while the battery is still raised by charging
+Preferences batteryStore;
+bool batteryStoreOpen = false;
+int batteryPctSaved = -1;
 
-  if (vBat >= 4.00f) {
-    return 85 + (int)((vBat - 4.00f) / (4.18f - 4.00f) * 15.0f);
-  } else if (vBat >= 3.75f) {
-    return 50 + (int)((vBat - 3.75f) / (4.00f - 3.75f) * 35.0f);
-  } else if (vBat >= 3.60f) {
-    return 20 + (int)((vBat - 3.60f) / (3.75f - 3.60f) * 30.0f);
-  } else {
-    return (int)((vBat - 3.30f) / (3.60f - 3.30f) * 20.0f);
+void restoreBatteryLevel() {
+  batteryStoreOpen = batteryStore.begin("shiro_bat", false);
+  if (!batteryStoreOpen) return;
+  batteryPctSaved = batteryStore.getShort("pct", -1);
+  if (batteryPctSaved >= 0) batteryGauge.restoreLevel(batteryPctSaved, (uint32_t)millis());
+}
+
+void updateBattery(unsigned long now) {
+  batteryGauge.update(readBatteryVoltage(), usb_serial_jtag_is_connected(), (uint32_t)now);
+  currentVBat = batteryGauge.voltage();
+  currentBatteryPct = batteryGauge.percent();
+  isCharging = batteryGauge.isCharging();
+  if (batteryStoreOpen && now >= 15000 && currentBatteryPct != batteryPctSaved) {
+    batteryStore.putShort("pct", (int16_t)currentBatteryPct);
+    batteryPctSaved = currentBatteryPct;
   }
 }
 
-bool detectCharging(float vBat) {
-  if (usb_serial_jtag_is_connected()) {
-    return true;
+// -----------------------------------------------------------------------------
+// HW-605 (MAX30102) set-up, at start and again while it is in fault (V5.7)
+// -----------------------------------------------------------------------------
+bool initPulseSensor() {
+  bool ok = particleSensor.begin(Wire, I2C_SPEED_STANDARD);
+  if (ok) {
+    // 400 samples per second averaged by 4 = 100 samples per second, red + infrared
+    particleSensor.setup(PPG_LED_CURRENT, 4, 2, 400, 411, 4096);
+    particleSensor.setPulseAmplitudeRed(PPG_LED_CURRENT);
+    particleSensor.setPulseAmplitudeGreen(0);
   }
-  if (vBat >= 4.18f) {
-    return true;
-  }
-  float oldestVBat = vBatHistory[(vBatHistoryIndex + 1) % 6];
-  if (vBat - oldestVBat >= 0.035f) {
-    return true;
-  }
-  return false;
+  // The library's begin() starts the bus on its default pins: back to ours (the MPU-6050 shares it)
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000);
+  return ok;
 }
 
 // -----------------------------------------------------------------------------
@@ -269,11 +348,24 @@ class MyServerCallbacks : public BLEServerCallbacks {
 
 class ControlCallback : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* pCharacteristic) {
+    // KEY LOGIC (V5.4): "PASSIVE" ends live vitals now (a fall alert keeps them on until its
+    // hold is over); "ACTIVE:<seconds>" streams for that long (30-600 s); anything else,
+    // including the plain "ACTIVE" of older anchors, streams for 120 s.
     String value = pCharacteristic->getValue();
-    if (value.length() > 0) {
-      Serial.printf("[BLE GATT CMD] Received '%s' -> 1 Hz Active Mode for %lu s!\n", value.c_str(), ACTIVE_STREAM_TIMEOUT / 1000UL);
-      activeModeEndTime = millis() + ACTIVE_STREAM_TIMEOUT;
+    value.trim();
+    if (value.length() == 0) return;
+    if (value.equalsIgnoreCase("PASSIVE")) {
+      activeModeEndTime = millis();
+      Serial.println("[BLE GATT CMD] Received 'PASSIVE' -> live vitals stopped; back to a measurement every 3 minutes.");
+      return;
     }
+    unsigned long seconds = ACTIVE_STREAM_TIMEOUT / 1000UL;
+    if (value.startsWith("ACTIVE:")) {
+      long asked = value.substring(7).toInt();
+      if (asked >= 30 && asked <= 600) seconds = (unsigned long)asked;
+    }
+    Serial.printf("[BLE GATT CMD] Received '%s' -> 1 Hz Active Mode for %lu s!\n", value.c_str(), seconds);
+    activeModeEndTime = millis() + seconds * 1000UL;
   }
 };
 
@@ -366,7 +458,66 @@ bool initMPU6050() {
 
   uint8_t accelConfig = 0;
   if (!mpuRead(MPU_REG_ACCEL_CONFIG, &accelConfig, 1)) return false;
-  return (accelConfig & 0x18) == MPU_ACCEL_RANGE_16G;
+  if ((accelConfig & 0x18) != MPU_ACCEL_RANGE_16G) return false;
+  imuFifo = startMpuFifo();   // V5.4; on failure the sensor is read directly, 50 times a second
+  lastImuSampleMs = millis();
+  return true;
+}
+
+// ----- V5.4: the sensor's own FIFO -----
+// KEY LOGIC: the MPU-6050 samples at exactly 50 Hz into its 1024-byte FIFO (6 bytes a
+// sample: about 3.4 s). The loop reads whatever has piled up, so a pause of the loop
+// (a BLE connection, Serial output, the battery reading) no longer loses a sample, or the
+// peak of an impact. Without the FIFO the sensor is read directly, as before.
+
+bool startMpuFifo() {
+  if (!mpuWrite(MPU_REG_CONFIG, 0x01)) return false;        // low-pass 184 Hz, 1 kHz internal rate
+  if (!mpuWrite(MPU_REG_SMPLRT_DIV, 19)) return false;      // 1 kHz / (1 + 19) = 50 Hz
+  if (!mpuWrite(MPU_REG_FIFO_EN, 0x00)) return false;
+  if (!mpuWrite(MPU_REG_USER_CTRL, 0x04)) return false;     // empty the FIFO
+  delay(2);
+  if (!mpuWrite(MPU_REG_FIFO_EN, 0x08)) return false;       // accelerometer only
+  if (!mpuWrite(MPU_REG_USER_CTRL, 0x40)) return false;     // FIFO on
+  return true;
+}
+
+bool toSample(const uint8_t* raw, ImuSample& s) {
+  int16_t rawX = (int16_t)((raw[0] << 8) | raw[1]);
+  int16_t rawY = (int16_t)((raw[2] << 8) | raw[3]);
+  int16_t rawZ = (int16_t)((raw[4] << 8) | raw[5]);
+  if (rawX == 0 && rawY == 0 && rawZ == 0) return false;   // sensor reset into sleep
+  s.ax = rawX / MPU_LSB_PER_G;
+  s.ay = rawY / MPU_LSB_PER_G;
+  s.az = rawZ / MPU_LSB_PER_G;
+  s.g = sqrt(s.ax * s.ax + s.ay * s.ay + s.az * s.az);
+  return true;
+}
+
+// Reads the samples waiting in the FIFO (oldest first). Returns false on a read error.
+bool readMpuFifo(ImuSample* out, int& n) {
+  n = 0;
+  uint8_t c[2];
+  if (!mpuRead(MPU_REG_FIFO_COUNTH, c, 2)) return false;
+  uint16_t bytes = (uint16_t)((c[0] << 8) | c[1]);
+  if (bytes >= 1020) {
+    // Full: the oldest samples are already lost. Start again cleanly.
+    imuFifoOverflows++;
+    mpuWrite(MPU_REG_USER_CTRL, 0x44);   // reset + on
+    Serial.printf("[IMU] FIFO overflow #%u (the loop paused > 3 s): samples lost, FIFO restarted.\n", (unsigned)imuFifoOverflows);
+    return true;
+  }
+  int waiting = bytes / 6;
+  if (waiting > IMU_BATCH_MAX) waiting = IMU_BATCH_MAX;
+  uint8_t raw[120];                      // up to 20 samples per I2C read
+  while (n < waiting) {
+    int chunk = waiting - n > 20 ? 20 : waiting - n;
+    if (!mpuRead(MPU_REG_FIFO_R_W, raw, (uint8_t)(chunk * 6))) return false;
+    for (int i = 0; i < chunk; i++) {
+      if (toSample(raw + i * 6, out[n])) n++;
+      else { waiting--; }
+    }
+  }
+  return true;
 }
 
 // Reads the total acceleration in g. Returns false when the read failed; the
@@ -486,9 +637,15 @@ void reportFallChecks() {
     const char* mode = vitalsMode == MODE_ACTIVE_STREAM ? "1Hz ACTIVE" : (vitalsMode == MODE_PASSIVE_BURST ? "3m BURST" : "3m SLEEP");
     switch (c.outcome) {
       case FALL_CHECK_CONFIRMED:
-        Serial.printf("[FALL CHECK] FALL | free-fall %lu ms (needs %lu), lowest %.2f g | impact %.2f g (needs %.2f) | motion after %.2f g (limit %.2f) | largest sample gap %lu ms | %s\n",
+        Serial.printf("[FALL CHECK] FALL | free-fall %lu ms (needs %lu), lowest %.2f g | impact %.2f g (needs %.2f) | motion after %.2f g (limit %.2f) | forearm %.2f g (limit %.2f), turned %.0f deg (needs %.0f) | largest sample gap %lu ms | %s\n",
                       (unsigned long)c.freefallMs, (unsigned long)k.freefallMinMs, c.lowestG, c.impactG, k.impactG,
-                      c.motionG, c.limitG, (unsigned long)c.largestGapMs, mode);
+                      c.motionG, c.limitG, c.forearmLevel, k.maxForearmLevel, c.turnDeg, k.minTurnDeg,
+                      (unsigned long)c.largestGapMs, mode);
+        break;
+      case FALL_CHECK_FOREARM:
+        // V5.5: still after an impact, but the forearm hangs, is slanted or did not turn
+        Serial.printf("[FALL CHECK] no alarm: FOREARM NOT LYING FLAT | impact %.2f g, lowest %.2f g before it | motion after %.2f g | forearm %.2f g (limit %.2f), turned %.0f deg (needs %.0f) | %s\n",
+                      c.impactG, c.lowestG, c.motionG, c.forearmLevel, k.maxForearmLevel, c.turnDeg, k.minTurnDeg, mode);
         break;
       case FALL_CHECK_MOVING:
         Serial.printf("[FALL CHECK] no alarm: MOVING after the impact | free-fall %lu ms, lowest %.2f g | impact %.2f g | motion after %.2f g, limit %.2f%s | largest sample gap %lu ms | %s\n",
@@ -508,6 +665,11 @@ void reportFallChecks() {
       default:
         break;
     }
+    // V5.4: where gravity falls on the sensor's axes right now (about 0.4 s average): lying
+    // on the floor and an arm hanging down differ here (forearm-orientation rule)
+    if (imuFifo) {
+      Serial.printf("[FALL CHECK]   gravity on the sensor: x %.2f y %.2f z %.2f g\n", gravX, gravY, gravZ);
+    }
   }
   const bool hold = fallDetector.emergency();
   if (reportedFallHold && !hold) Serial.println("[FALL] Alert hold over: watching for falls again.");
@@ -522,7 +684,7 @@ void setup() {
   delay(1500);
 
   Serial.println("\n==========================================================");
-  Serial.println("  SHIRO Wristband Tag - Adaptive Telemetry (V5.3 - Protocol 2)");
+  Serial.println("  SHIRO Wristband Tag - Adaptive Telemetry (V5.7 - Protocol 2)");
   Serial.println("  Hardware: Seeed Studio XIAO ESP32-C6");
   Serial.println("==========================================================");
 
@@ -533,7 +695,8 @@ void setup() {
   // 2. Initialize MPU-6050 (+/-16 g) and verify that it answers
   imuFault = !initMPU6050();
   if (!imuFault) {
-    Serial.printf("[OK] MPU-6050 ready: +/-16 g range, WHO_AM_I = 0x%02X.\n", mpuWhoAmI);
+    Serial.printf("[OK] MPU-6050 ready: +/-16 g range, WHO_AM_I = 0x%02X, %s.\n", mpuWhoAmI,
+                  imuFifo ? "50 Hz into its FIFO (no sample lost in a pause)" : "FIFO not available: read directly");
     if (mpuWhoAmI != 0x68 && mpuWhoAmI != 0x70 && mpuWhoAmI != 0x71 && mpuWhoAmI != 0x72 && mpuWhoAmI != 0x98) {
       Serial.println("[WARN] Unexpected WHO_AM_I value: check the readings of this sensor before trusting them.");
     }
@@ -544,7 +707,7 @@ void setup() {
 
   // 3. Self-test of the fall state machine with built-in traces (no sensor involved)
   FallSelfTestResult selfTest = runFallSelfTest();
-  Serial.printf("[SELF-TEST] Fall detector: %s (fall: %s, soft fall: %s, short dip: %s, movement: %s, arm drop while standing: %s)\n",
+  Serial.printf("[SELF-TEST] Fall detector: %s (fall: %s, soft fall: %s, no free-fall: %s, movement: %s, arm drop while standing: %s)\n",
                 selfTest.passed() ? "PASS" : "FAIL",
                 selfTest.fallDetected ? "detected" : "MISSED",
                 selfTest.softFallDetected ? "detected" : "MISSED",
@@ -553,27 +716,24 @@ void setup() {
                 selfTest.armDropIgnored ? "ignored" : "FALSE ALARM");
 
   // 4. Initialize HW-605 (MAX30102)
-  if (particleSensor.begin(Wire, I2C_SPEED_STANDARD)) {
-    // 400 samples per second averaged by 4 = 100 samples per second, red + infrared
-    particleSensor.setup(PPG_LED_CURRENT, 4, 2, 400, 411, 4096);
-    particleSensor.setPulseAmplitudeRed(PPG_LED_CURRENT);
-    particleSensor.setPulseAmplitudeGreen(0);
-    maxReady = true;
+  maxReady = initPulseSensor();
+  if (maxReady) {
     Serial.println("[OK] HW-605 (MAX30102) Initialized.");
   } else {
-    Serial.println("[FAIL] HW-605 not responding. Vitals are OFF. The fault is reported in every packet.");
+    Serial.println("[FAIL] HW-605 not responding. Vitals are OFF until it answers (tried again every 5 s).");
+    Serial.println("       The fault is reported in every packet.");
   }
-
-  Wire.begin(I2C_SDA, I2C_SCL);
-  Wire.setClock(100000);
+  lastPpgRetry = millis();
 
   // 5. Initialize Battery Sense ADC (Pin D0)
   pinMode(BATTERY_ADC_PIN, INPUT);
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);
-  currentVBat = readBatteryVoltage();
-  currentBatteryPct = calculateBatteryPercentage(currentVBat);
-  Serial.printf("[OK] Battery Monitoring Initialized: %.2fV (%d%%)\n", currentVBat, currentBatteryPct);
+  restoreBatteryLevel();
+  if (batteryPctSaved >= 0) Serial.printf("[OK] Battery level kept from before the restart: %d%%\n", batteryPctSaved);
+  updateBattery(millis());
+  Serial.printf("[OK] Battery Monitoring Initialized: %.2fV (%d%%)%s\n", currentVBat, currentBatteryPct,
+                isCharging ? ", charging" : "");
 
   // 6. Initialize BLE Device, GATT Server & Control Characteristic
   BLEDevice::init("SHIRO-WRISTBAND");
@@ -624,19 +784,26 @@ void loop() {
 #endif
 
   // 1. High-Frequency Kinematic Sampling (~50 Hz) for Algorithm 3 Fall Detection
+  //    V5.4: the samples come from the sensor's FIFO, each 20 ms after the one before
   static unsigned long lastImuTime = 0;
   if (now - lastImuTime >= 20) {
     lastImuTime = now;
 
-    float sampleG = 0.0f;
+    ImuSample batch[IMU_BATCH_MAX];
+    int batchCount = 0;
     bool sampleOk = false;
+    bool attempted = true;
     if (!imuFault) {
-      sampleOk = readMPU6050TotalG(sampleG);
+      if (imuFifo) sampleOk = readMpuFifo(batch, batchCount);
+      else { float g = 0.0f; sampleOk = readMPU6050TotalG(g); if (sampleOk) { batch[0] = { gravX, gravY, gravZ, g }; batchCount = 1; } }
     } else if (now - lastImuRecoveryAttempt >= IMU_RECOVERY_INTERVAL_MS) {
       // A failed sensor is retried every 2 seconds, not 50 times a second, so a
       // stuck I2C bus cannot slow down the pulse sensor and the broadcast.
       lastImuRecoveryAttempt = now;
-      sampleOk = initMPU6050() && readMPU6050TotalG(sampleG);
+      sampleOk = initMPU6050();
+      batchCount = 0;
+    } else {
+      attempted = false;
     }
 
     if (sampleOk) {
@@ -645,19 +812,46 @@ void loop() {
         imuFault = false;
         Serial.println("[IMU] Accelerometer is delivering data again. Fall detection is back ON.");
       }
-      currentG = sampleG;
-
-      if (fallDetector.update(sampleG, now)) {
-        activeModeEndTime = now + ACTIVE_STREAM_TIMEOUT; // Automatically engage 1 Hz streaming on emergency
-        Serial.printf("\n[ALERT] *** ON-CHIP KINEMATIC FALL CONFIRMED! #%u | free-fall min %.2fg | impact %.2fg | post-impact motion %.2fg ***\n",
-                      (unsigned)fallDetector.eventCounter(), fallDetector.minFreefallG(),
-                      fallDetector.peakImpactG(), fallDetector.stillnessG());
+      // Times: 20 ms apart; brought back to the clock when they drift (after an overflow)
+      if ((long)(now - lastImuSampleMs) > 200 + 20L * batchCount || (long)(lastImuSampleMs - now) > 200) {
+        lastImuSampleMs = now - 20UL * batchCount;
       }
+#if BENCH_RAW_LOG
+      // Bench build only: every sample in milli-g (x,y,z) so the motion and fall rules can be
+      // tuned on a computer from real walks and falls
+      if (batchCount > 0) {
+        static char rawLine[24 + IMU_BATCH_MAX * 20];
+        int pos = snprintf(rawLine, sizeof(rawLine), "[RAW] %lu", now);
+        for (int i = 0; i < batchCount && pos < (int)sizeof(rawLine) - 20; i++) {
+          pos += snprintf(rawLine + pos, sizeof(rawLine) - pos, " %d,%d,%d",
+                          (int)(batch[i].ax * 1000.0f), (int)(batch[i].ay * 1000.0f), (int)(batch[i].az * 1000.0f));
+        }
+        Serial.println(rawLine);
+      }
+#endif
+      for (int i = 0; i < batchCount; i++) {
+        const ImuSample& s = batch[i];
+        const unsigned long t = imuFifo ? (lastImuSampleMs += 20) : now;
+        currentG = s.g;
+        if (imuFifo) {
+          gravX += (s.ax - gravX) * 0.05f;
+          gravY += (s.ay - gravY) * 0.05f;
+          gravZ += (s.az - gravZ) * 0.05f;
+        }
+        motionClassifier.update(s.g, imuFifo ? s.ax : NAN);   // V5.5: the forearm axis too
+        if (imuFifo ? fallDetector.update(s.g, t, s.ax, s.ay, s.az) : fallDetector.update(s.g, t)) {
+          activeModeEndTime = now + ACTIVE_STREAM_TIMEOUT; // Automatically engage 1 Hz streaming on emergency
+          Serial.printf("\n[ALERT] *** ON-CHIP KINEMATIC FALL CONFIRMED! #%u | free-fall min %.2fg | impact %.2fg | post-impact motion %.2fg ***\n",
+                        (unsigned)fallDetector.eventCounter(), fallDetector.minFreefallG(),
+                        fallDetector.peakImpactG(), fallDetector.stillnessG());
+        }
+      }
+      if (batchCount == 0) fallDetector.service(now);
     } else {
       // No sample: keep an existing alert running, but never feed a made-up value
       fallDetector.service(now);
 
-      if (!imuFault) {
+      if (attempted && !imuFault) {
         if (imuFailStreak < 255) imuFailStreak++;
         if (imuFailStreak >= IMU_FAULT_AFTER_FAILURES) {
           imuFault = true;
@@ -677,7 +871,7 @@ void loop() {
     } else if (imuFault) {
       currentMotion = "STATIONARY"; // unknown; the fault flag tells receivers not to trust it
     } else if (sampleOk) {
-      currentMotion = classifyWristbandMotion(currentG);
+      currentMotion = motionStateName(motionClassifier.state());
 #if SHIRO_DEBUG_SHAKE_WAKE
       // Bench testing only: firm tap / shake triggers 1 Hz active mode
       static unsigned long lastTapWakeTime = 0;
@@ -757,9 +951,27 @@ void loop() {
     }
   }
 
+  // 3a. V5.7: the pulse sensor in fault is set up again every 5 s. Once it answers it
+  //     joins the present mode: asleep in the 3-minute pause, awake in a measurement.
+  if (!maxReady && now - lastPpgRetry >= PPG_RETRY_INTERVAL_MS) {
+    lastPpgRetry = now;
+    if (initPulseSensor()) {
+      maxReady = true;
+      ppgWasAwake = false;
+      if (vitalsMode == MODE_PASSIVE_SLEEP) {
+        particleSensor.shutDown();
+        maxSensorSleeping = true;
+      } else {
+        maxSensorSleeping = false;
+      }
+      Serial.println("[PPG] HW-605 answers again: vitals are back on.");
+    }
+  }
+
   // 3. Process MAX30102 I2C Samples (Only when sensor is awake)
   if (maxReady && !maxSensorSleeping) {
-    particleSensor.check();
+    if (!ppgWasAwake) { ppgWasAwake = true; lastPpgSampleMs = now; }
+    if (particleSensor.check() > 0) lastPpgSampleMs = now;
 
     while (particleSensor.available()) {
       uint32_t irVal  = particleSensor.getFIFOIR();
@@ -805,19 +1017,50 @@ void loop() {
       (void)newEstimate;
 #endif
     }
+
+    // Awake but no sample for 3 s: the sensor lost its power or its wires for a moment
+    if (now - lastPpgSampleMs >= PPG_SILENT_FAULT_MS) {
+      maxReady = false;
+      ppgWasAwake = false;
+      maxSensorSleeping = false;
+      lastPpgRetry = now;
+      beatAvg = 0;
+      spo2Avg = 0;
+      touchState = 0;
+      pulse.reset();
+#if SHIRO_PPG_RECORDER
+      ppgStop("sensor fault");
+#endif
+      Serial.println("[PPG] FAULT: HW-605 delivered no sample for 3 s. Vitals are OFF until it answers (tried every 5 s).");
+    }
+  } else {
+    ppgWasAwake = false;
   }
 
   // 4. Periodic Battery Check (Every 1 second)
   if (now - lastBatteryCheckTime >= BATTERY_CHECK_INTERVAL) {
     lastBatteryCheckTime = now;
-    float newVBat = readBatteryVoltage();
-    currentVBat = (currentVBat * 0.7f) + (newVBat * 0.3f);
-    currentBatteryPct = calculateBatteryPercentage(currentVBat);
+    updateBattery(now);
+  }
+  // V5.6: the battery's numbers every 10 s (the level, the voltage, and while charging
+  // the rise taken off: "measured" at the plug-in step, or the default)
+  if (!ppgRecording && now - lastBatteryLine >= BATTERY_LINE_INTERVAL) {
+    lastBatteryLine = now;
+    Serial.printf("[BATTERY] %d%% shown, %d%% from the voltage | %.3f V, without the charger %.3f V | %s",
+                  currentBatteryPct, batteryGauge.targetPercent(), currentVBat, batteryGauge.restVoltage(),
+                  isCharging ? "charging" : "on battery");
+    if (isCharging) Serial.printf(", rise %.3f V (%s)", batteryGauge.chargeRise(),
+                                  batteryGauge.chargeRiseMeasured() ? "measured" : "default");
+    Serial.println();
+  }
 
-    vBatHistory[vBatHistoryIndex] = currentVBat;
-    vBatHistoryIndex = (vBatHistoryIndex + 1) % 6;
-
-    isCharging = detectCharging(currentVBat);
+  // 4b. V5.4: the motion state's numbers and the direction of gravity, once a second
+  static unsigned long lastMotionLine = 0;
+  if (!ppgRecording && now - lastMotionLine >= 1000) {
+    lastMotionLine = now;
+    Serial.printf("[MOTION] %s | sd %.3f g | rhythm %.2f at %.2f s | gravity x %.2f y %.2f z %.2f g\n",
+                  currentMotion, motionClassifier.sd(), motionClassifier.rhythm(), motionClassifier.periodS(),
+                  gravX, gravY, gravZ);
   }
 
   // 5. Update Dynamic BLE Broadcast (Every 200ms = 5 Hz)

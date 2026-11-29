@@ -101,4 +101,38 @@ function zoneAt(zoneMap, x, y) {
   return { id: 'ROOM', type: 'ROOM', label: 'Rest of the room' };
 }
 
-module.exports = { buildZones, zoneAt, bedFootprint, BED_MARGIN_M, DOOR_DEPTH_M, OUTSIDE_MARGIN_M };
+// ---------------------------------------------------------------------------
+// Final fixes B6 (10.5): the zone a patient is shown in, with hysteresis
+// ---------------------------------------------------------------------------
+// KEY LOGIC: a Bluetooth position wanders about 1 m (replay of the position tests:
+// 68 % of fixes within 1.0 m after the LiDAR calibration), so at the edge of a bed zone
+// the zone would flip several times a minute. A new zone is shown only after the
+// position stayed in it for ZONE_HOLD_MS (3 s for Bluetooth; 1 s when the LiDAR or a
+// headset sees the patient, which are accurate to about 0.2 m).
+const ZONE_HOLD_MS = { BLE: 3000, LIDAR: 1000, HEADSET: 1000 };
+
+// The radius of the uncertainty circle on the maps (m): the error that 68 % of positions
+// stay within. Bluetooth: replay of the 21 Nov runs with the LiDAR calibration (p68
+// 1.02 m; 1.38 m before it). LiDAR and headset: the person's centre, about 0.2 m.
+const UNCERTAINTY_M = { BLE: 1.0, LIDAR: 0.2, HEADSET: 0.2 };
+
+/**
+ * One step of the zone shown for a tag.
+ * @param {object|null} state  the previous state (null at first)
+ * @param {{id, type, label}} zone  the zone the position is in now
+ * @param {number} now  ms
+ * @param {number} holdMs  how long a new zone must last before it is shown
+ * @returns {{zone, since, candidate, candidateSince}} the new state; state.zone is shown
+ */
+function trackZone(state, zone, now, holdMs) {
+  if (!state || !state.zone) return { zone, since: now, candidate: null, candidateSince: 0 };
+  if (zone.id === state.zone.id) return { ...state, candidate: null, candidateSince: 0 };
+  if (!state.candidate || state.candidate.id !== zone.id) return { ...state, candidate: zone, candidateSince: now };
+  if (now - state.candidateSince >= holdMs) return { zone, since: now, candidate: null, candidateSince: 0 };
+  return state;
+}
+
+module.exports = {
+  buildZones, zoneAt, bedFootprint, trackZone,
+  BED_MARGIN_M, DOOR_DEPTH_M, OUTSIDE_MARGIN_M, ZONE_HOLD_MS, UNCERTAINTY_M
+};

@@ -211,7 +211,7 @@ namespace ShiroMR.UI
         {
             if (!IsShown) return;
             var net = ShiroNetworkManager.Instance;
-            if (!_liveSubscribed && net != null) { net.OnActiveModeResult += HandleLive; _liveSubscribed = true; }
+            if (!_liveSubscribed && net != null) { net.OnActiveModeResult += HandleLive; net.OnActiveModeEnded += HandleLiveEnded; _liveSubscribed = true; }
 
             var now = BuildNow(Holo());
             SetNow(now);
@@ -355,8 +355,9 @@ namespace ShiroMR.UI
             bool asking = !live && now - _liveAskedAt < 10f;
             string liveLine = live ? $"Live vitals: one reading a second, {Mathf.CeilToInt(_liveUntil - now)} s left." : _liveText;
             if (asking) liveLine = "Asking the wristband for live vitals…";
-            _live.SetText(live ? $"Live: {Mathf.CeilToInt(_liveUntil - now)} s left" : asking ? "Asking…" : "Live vitals, 2 min");
-            _live.SetInteractable(!live && !asking && (net == null || net.IsConnected) && !string.IsNullOrEmpty(_tag));
+            // B3: while live, the same button stops it
+            _live.SetText(live ? $"Stop live ({Mathf.CeilToInt(_liveUntil - now)} s)" : asking ? "Asking…" : "Live vitals, 2 min");
+            _live.SetInteractable(!asking && (net == null || net.IsConnected) && !string.IsNullOrEmpty(_tag));
 
             string note = now < _noteUntil ? _noteText : null;
             string text = liveLine;
@@ -412,13 +413,28 @@ namespace ShiroMR.UI
         {
             var net = ShiroNetworkManager.Instance;
             if (net == null || !net.IsConnected) { _liveText = "Live vitals: not connected to the edge server."; return; }
-            if (!_liveSubscribed) { net.OnActiveModeResult += HandleLive; _liveSubscribed = true; }
+            if (!_liveSubscribed) { net.OnActiveModeResult += HandleLive; net.OnActiveModeEnded += HandleLiveEnded; _liveSubscribed = true; }
+            if (_liveUntil > Time.time)
+            {
+                // Live now: stop it
+                if (net.RequestPassiveMode(_tag, _subject != null ? _subject.mac_address : null)) { _liveAskedAt = Time.time; _liveText = "Stopping live vitals…"; }
+                else _liveText = "Live vitals could not be stopped.";
+                return;
+            }
             if (net.RequestActiveMode(_tag, _subject != null ? _subject.mac_address : null))
             {
                 _liveAskedAt = Time.time;
                 _liveText = null;
             }
             else _liveText = "Live vitals could not be asked for.";
+        }
+
+        private void HandleLiveEnded(string tag, bool ok, string text)
+        {
+            if (!IsShown || !string.Equals(tag, _tag, StringComparison.OrdinalIgnoreCase)) return;
+            _liveAskedAt = -100f;
+            if (ok) _liveUntil = 0f;
+            _liveText = ok ? text : $"Live vitals not stopped: {text}";
         }
 
         private void HandleLive(string tag, bool ok, string text, int seconds)

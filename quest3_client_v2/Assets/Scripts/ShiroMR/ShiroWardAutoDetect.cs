@@ -203,6 +203,42 @@ namespace ShiroMR
                    local.z >= margin && local.z <= w.width_y - margin;
         }
 
+        /// <summary>
+        /// Final fixes B7: called after this headset saved the active ward's anchor. Another
+        /// ward whose saved anchor puts it at the same spot (the middle of either rectangle
+        /// inside the other) was set up in this room before, for example when the anchors were
+        /// moved from WARD-005 to WARD-004. Its alignment is cleared on this headset and on the
+        /// edge server, so ward detection cannot switch to it here. Returns the wards cleared.
+        /// </summary>
+        // KEY LOGIC: one room, one ward: the newest alignment wins.
+        public List<string> ForgetWardsAtSameSpot(string savedWardId)
+        {
+            var cleared = new List<string>();
+            var net = ShiroNetworkManager.Instance;
+            var spatial = WardSpatialManager.Instance;
+            var tool = WardAlignmentTool.Instance;
+            if (net == null || spatial == null || spatial.wardOrigin == null || tool == null) return cleared;
+            WardSummary saved = FindWard(net, savedWardId);
+            if (saved == null || saved.length_x <= 0f || saved.width_y <= 0f) return cleared;
+            Vector3 savedMid = spatial.wardOrigin.TransformPoint(new Vector3(saved.length_x / 2f, 0f, saved.width_y / 2f));
+
+            foreach (var h in new List<WardAnchorHost>(_hosts.Values))
+            {
+                if (string.Equals(h.wardId, savedWardId, StringComparison.OrdinalIgnoreCase)) continue;
+                if (h.anchor == null || !h.anchor.Localized || h.host == null) continue;
+                WardSummary other = FindWard(net, h.wardId);
+                if (other == null || other.length_x <= 0f || other.width_y <= 0f) continue;
+                Vector3 otherMid = h.host.transform.TransformPoint(new Vector3(other.length_x / 2f, 0f, other.width_y / 2f));
+                if (!Inside(spatial.wardOrigin, saved, otherMid, 0f) && !Inside(h.host.transform, other, savedMid, 0f)) continue;
+
+                Debug.Log($"[SHIRO WARD DETECT] {h.wardId} was aligned at the same spot as {savedWardId}: its alignment is cleared.");
+                Release(h.wardId);
+                tool.ForgetWardAlignment(h.wardId);
+                cleared.Add(h.wardId);
+            }
+            return cleared;
+        }
+
         private static WardSummary FindWard(ShiroNetworkManager net, string wardId)
         {
             if (string.IsNullOrEmpty(wardId)) return null;

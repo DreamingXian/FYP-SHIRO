@@ -21,6 +21,9 @@
         <button class="btn btn-outline btn-sm admin-only" onclick="openCalibrationModal()" title="Teach the wall sensors this room's signal strength (technician)">
           🎯 Calibrate
         </button>
+        <button class="btn btn-outline btn-sm admin-only" onclick="openLidarCalibration()" title="Correct each wall sensor's signal strength from where the LiDAR saw the wristband (technician)">
+          📡 From LiDAR
+        </button>
         <button class="btn btn-outline btn-sm admin-only" onclick="openPositionTestPanel()" title="Measure how far the shown position is from where the wristband really is (technician)">
           📏 Position test
         </button>
@@ -68,10 +71,16 @@
           <div><span>Battery</span><b id="live-map-val-battery">--</b></div>
           <div><span>Wristband</span><b id="live-map-hardware-id">--</b></div>
           <div><span>Last message</span><b id="live-map-val-updated">--</b></div>
+          <div><span>Activity</span><b id="live-map-val-activity">--</b></div>
         </div>
 
         <div class="wo-actions">
-          <button type="button" class="btn btn-primary btn-sm" id="live-map-btn-activate-stream" title="The wristband sends its vitals every second for 2 minutes">▶ Live vitals for 2 min</button>
+          <select id="live-map-live-duration" class="form-control form-control-sm" style="width:auto;display:inline-block" title="How long live vitals run">
+            <option value="120" selected>2 min</option>
+            <option value="300">5 min</option>
+            <option value="600">10 min</option>
+          </select>
+          <button type="button" class="btn btn-primary btn-sm" id="live-map-btn-activate-stream" title="The wristband sends its vitals every second, for the time chosen; press again to stop">▶ Live vitals</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="openSelectedPatientProfile()">Profile</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="openSelectedPatientIncidents()">Incidents</button>
         </div>
@@ -87,7 +96,7 @@
           <summary>Technician details</summary>
           <div class="wo-tech-grid">
             <div><span>Position</span><b id="live-map-val-coords">--</b></div>
-            <div><span>Motion (not reliable)</span><b id="live-map-val-confidence">--</b></div>
+            <div><span>Motion state (position)</span><b id="live-map-val-confidence">--</b></div>
             <div><span>MAC address</span><b id="live-map-tag-mac" class="mono">--</b></div>
             <div><span>Messages</span><b id="live-map-rate-text">--</b></div>
           </div>

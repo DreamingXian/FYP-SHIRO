@@ -1,6 +1,6 @@
 /*
  * =========================================================================================
- *   SHIRO Anchor Node - Combined RSSI Localization & Vitals Gateway (V4.1 - Protocol 2)
+ *   SHIRO Anchor Node - Combined RSSI Localization & Vitals Gateway (V4.2 - Protocol 2)
  *   Hardware: ESP32-WROOM-32E (or generic ESP32); also ESP32-S3 and Seeed XIAO ESP32-C3
  *             (with its FPC antenna attached), unchanged. Partition scheme "Huge APP" on all.
  *   Bluetooth: Arduino-ESP32 3.3 uses Bluedroid on the ESP32 and NimBLE on the ESP32-S3
@@ -93,6 +93,7 @@ volatile uint32_t wristbandReports = 0;          // of those, from a SHIRO wrist
 
 volatile bool pendingCmd = false;
 char pendingTargetMac[24] = {0};
+char pendingCommand[16] = "ACTIVE";   // V4.2: what to write to the wristband (ACTIVE, ACTIVE:<s>, PASSIVE)
 
 unsigned long lastPublishTime = 0;
 unsigned long lastPacketHeard = 0;
@@ -235,13 +236,32 @@ bool jsonTextField(const char* msg, const char* key, char* out, size_t outSize) 
   return *p == '\"';
 }
 
+// The text of a number field ("key":123) and its value; -1 when it is missing
+long jsonNumberField(const char* msg, const char* key, char* out, size_t outSize) {
+  char pattern[40];
+  snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+  const char* p = strstr(msg, pattern);
+  if (!p) return -1;
+  p = strchr(p + strlen(pattern), ':');
+  if (!p) return -1;
+  p++;
+  while (*p == ' ') p++;
+  size_t n = 0;
+  while (n + 1 < outSize && *p >= '0' && *p <= '9') out[n++] = *p++;
+  out[n] = '\0';
+  return n > 0 ? atol(out) : -1;
+}
+
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
   char msg[256];
   if (length >= sizeof(msg)) length = sizeof(msg) - 1;
   memcpy(msg, payload, length);
   msg[length] = '\0';
 
-  if (strstr(msg, "SET_ACTIVE") != nullptr) {
+  // Final fixes (B3): SET_ACTIVE carries a length ("duration", seconds) and SET_PASSIVE
+  // stops live vitals; both go to the wristband as text: "ACTIVE:<seconds>" or "PASSIVE"
+  const bool stop = strstr(msg, "SET_PASSIVE") != nullptr;
+  if (stop || strstr(msg, "SET_ACTIVE") != nullptr) {
     char targetMac[24] = {0};
     char targetAnchor[24] = {0};
     jsonTextField(msg, "target_mac", targetMac, sizeof(targetMac));
@@ -256,6 +276,15 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       return; // meant for another anchor
     }
 
+    if (stop) {
+      strncpy(pendingCommand, "PASSIVE", sizeof(pendingCommand) - 1);
+    } else {
+      char durationText[8] = {0};
+      long seconds = jsonNumberField(msg, "duration", durationText, sizeof(durationText));
+      if (seconds >= 30 && seconds <= 600) snprintf(pendingCommand, sizeof(pendingCommand), "ACTIVE:%ld", seconds);
+      else strncpy(pendingCommand, "ACTIVE", sizeof(pendingCommand) - 1);
+    }
+    pendingCommand[sizeof(pendingCommand) - 1] = '\0';
     if (strlen(targetMac) >= 12) {
       // Connect only if this anchor heard the target tag within 3.5s with strong RSSI (>= -82 dBm)
       bool inRange = false;
@@ -273,7 +302,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
         strncpy(pendingTargetMac, targetMac, sizeof(pendingTargetMac) - 1);
         pendingTargetMac[sizeof(pendingTargetMac) - 1] = '\0';
         pendingCmd = true;
-        Serial.printf("\n[ANCHOR] Chosen for tag %s (RSSI: %d). Queued 1 Hz Active Mode Escalation!\n", targetMac, heardRssi);
+        Serial.printf("\n[ANCHOR] Chosen for tag %s (RSSI: %d). Queued '%s' for the wristband.\n", targetMac, heardRssi, pendingCommand);
       } else {
         Serial.printf("\n[ANCHOR] Chosen for tag %s, but it is not heard here now (weaker than -82 dBm or silent > 3.5 s). Command not carried out.\n", targetMac);
       }
@@ -304,8 +333,8 @@ void executeActiveModeCommand(const char* targetMacStr) {
       if (pRemoteService != nullptr) {
         BLERemoteCharacteristic* pRemoteChar = pRemoteService->getCharacteristic(controlCharUUID);
         if (pRemoteChar != nullptr) {
-          pRemoteChar->writeValue(String("ACTIVE"), false);
-          Serial.printf("[BLE CLIENT SUCCESS] Sent 'ACTIVE' to wristband %s!\n", targetMacStr);
+          pRemoteChar->writeValue(String(pendingCommand), false);
+          Serial.printf("[BLE CLIENT SUCCESS] Sent '%s' to wristband %s!\n", pendingCommand, targetMacStr);
         }
       }
       pClient->disconnect();
@@ -477,7 +506,7 @@ void setup() {
   delay(1500);
 
   Serial.println("\n==========================================================");
-  Serial.println("  SHIRO Wall Anchor - Dual RSSI & Telemetry Gateway (V4.1)");
+  Serial.println("  SHIRO Wall Anchor - Dual RSSI & Telemetry Gateway (V4.2)");
   Serial.println("  Universal Firmware - Identity Managed by Edge Server");
   Serial.printf("  Telemetry packet version %u\n", (unsigned)shiro::PACKET_VERSION);
   Serial.println("==========================================================");

@@ -44,6 +44,22 @@ const STALE_TIMEOUT_MS = 3500;
 const OFFLINE_TIMEOUT_MS = 5000;
 // Minimum interval (ms) between WebSocket position broadcasts per tag (~6.7 Hz)
 const MIN_BROADCAST_INTERVAL_MS = 140;
+// B2 (final fixes): the position locked while "still" is released when the positions of
+// the last 2 s are clearly elsewhere: the wristband's motion state is not reliable (F-3),
+// and a lock that only trusted it froze a walking patient (finding F-2). Replay of the
+// recorded runs (tools/replay_ble_runs.js): standing still as accurate as before.
+const RELEASE_WINDOW_MS = 2000;
+const RELEASE_DISTANCE_M = 0.8;
+// C2 (final fixes): RSSI and true distance pairs while the LiDAR follows a wristband
+const bleCalibration = require('./ips/ble_calibration');
+const zones = require('./ips/zones');
+
+// Final fixes B6: the zones of each ward (beds, door; from its layout) and the zone each
+// tag is shown in (with hysteresis, zones.trackZone)
+let wardZoneMaps = new Map();
+const tagZones = new Map();
+const lidarRssiPairs = new Map();   // wardId -> Map(anchor_id -> [{ rssi, distance, device_id }])
+const PAIRS_PER_ANCHOR = 3000;      // about 5 minutes of a followed wristband
 
 function getFilterKey(anchorDeviceId, tagId) {
   return `${anchorDeviceId}__${tagId}`;
@@ -307,6 +323,19 @@ async function reloadWardAnchorsCache() {
     }
     anchorToWardMap = newAnchorMap;
 
+    // B6: the zones of every ward (ward_service requires this file, so it is loaded here)
+    const wardService = require('./ward_service');
+    const newZoneMaps = new Map();
+    for (const r of rooms) {
+      try {
+        const layout = await wardService.getWardConfig(r.ward_id);
+        if (layout) newZoneMaps.set(r.ward_id, zones.buildZones(layout));
+      } catch (err) {
+        logger.warn(`[IPS ENGINE] No zones for ${r.ward_id}: ${err.message}`);
+      }
+    }
+    wardZoneMaps = newZoneMaps;
+
     logger.info(`[IPS ENGINE] Cached ${anchors.length} assigned anchors across ${rooms.length} wards.`);
   } catch (err) {
     logger.warn('[IPS ENGINE] Failed to reload ward anchors cache:', err.message);
@@ -515,6 +544,19 @@ function recordAnchorReading({ anchorId, anchorMac, tagId, tagMac, rawRssi, time
     }
   }
 
+  // 7b. Release (B2): the median of the last 2 s of solved positions, clearly away from the
+  //     locked position, moves the lock there, whatever the motion state says
+  if (!ks.recentSolved) ks.recentSolved = [];
+  ks.recentSolved.push({ x: solved.x, y: solved.y, t: now });
+  while (ks.recentSolved.length && now - ks.recentSolved[0].t > RELEASE_WINDOW_MS) ks.recentSolved.shift();
+  if (ks.lockedPosition && ks.recentSolved.length >= 3) {
+    const mx = getMedian(ks.recentSolved.map(p => p.x));
+    const my = getMedian(ks.recentSolved.map(p => p.y));
+    if (Math.hypot(mx - ks.lockedPosition.x, my - ks.lockedPosition.y) > RELEASE_DISTANCE_M) {
+      ks.lockedPosition = { x: mx, y: my };
+    }
+  }
+
   // 8. DISPLACEMENT VELOCITY LIMITING (Physics-constrained Puck Dynamics)
   if (motionStateText === 'STATIONARY') {
     // 100% Locked position: Zero drift!
@@ -617,7 +659,7 @@ function recordAnchorReading({ anchorId, anchorMac, tagId, tagMac, rawRssi, time
       calibration: getCalibration(),
       timestamp: now,
       // A headset or the LiDAR that sees the patient gives the map position (x, y); ble_x / ble_y stay Bluetooth
-      ...headsetPositions.positionFields({ x: smoothX, y: smoothY }, headsetPositions.fresh(canonicalTagId, now), lidarPositions.fresh(canonicalTagId, now))
+      ...mapFields(canonicalTagId, wardId, { x: smoothX, y: smoothY }, now)
     });
 
     // Log spatial trajectory to InfluxDB (Table 4.10)
@@ -685,8 +727,30 @@ function currentPositionMessage(tagId, now = Date.now()) {
     // Offline: no anchor hears it. Otherwise left out, so the map keeps the anchors last heard
     anchors_used: pos.status === 'OFFLINE' ? [] : undefined,
     timestamp: pos.status === 'OFFLINE' ? pos.last_seen : now,
-    ...headsetPositions.positionFields(pos, headsetPositions.fresh(tagId, now), lidarPositions.fresh(tagId, now))
+    ...mapFields(tagId, pos.ward_id, pos, now)
   };
+}
+
+/**
+ * The map position of a tag (the headset's, else the LiDAR's, else Bluetooth; see
+ * headsetPositions.positionFields) with, from the final fixes B6, the zone it is shown in
+ * (zone_id, zone_type, zone_label; with hysteresis) and the radius of its uncertainty
+ * circle (uncertainty_m).
+ */
+function mapFields(tagId, wardId, ble, now = Date.now()) {
+  const fields = headsetPositions.positionFields(ble, headsetPositions.fresh(tagId, now), lidarPositions.fresh(tagId, now));
+  const source = fields.source || 'BLE';
+  fields.uncertainty_m = zones.UNCERTAINTY_M[source] || zones.UNCERTAINTY_M.BLE;
+  const zoneMap = wardZoneMaps.get(fields.ward_id || wardId);
+  if (zoneMap && Number.isFinite(fields.x) && Number.isFinite(fields.y)) {
+    const state = zones.trackZone(tagZones.get(tagId) || null, zones.zoneAt(zoneMap, fields.x, fields.y), now,
+      zones.ZONE_HOLD_MS[source] || zones.ZONE_HOLD_MS.BLE);
+    tagZones.set(tagId, state);
+    fields.zone_id = state.zone.id;
+    fields.zone_type = state.zone.type;
+    fields.zone_label = state.zone.label;
+  }
+  return fields;
 }
 
 /** The current position message of every tracked tag (see currentPositionMessage). */
@@ -756,6 +820,7 @@ function applyLidarPosition(tagId, { x, y, wardId, key = null, held = false, inB
     endLidarPosition(tag, now);
     return false;
   }
+  if (!held) collectLidarPairs(tag, wardId, x, y, now);
   if (lidarPositions.set(tag, { x, y, wardId, key, held, inBed }, now)) {
     const what = !held ? `follows the patient of ${tag} (${key})`
       : inBed ? `holds the patient of ${tag} in bed` : `lost the patient of ${tag}, last position held`;
@@ -763,6 +828,53 @@ function applyLidarPosition(tagId, { x, y, wardId, key = null, held = false, inB
   }
   if (lidarPositions.broadcastDue(tag, now, MIN_BROADCAST_INTERVAL_MS)) broadcastCurrentPosition(tag, now);
   return true;
+}
+
+/**
+ * C2: while the LiDAR follows a wristband, each anchor's fresh filtered RSSI and its true
+ * distance (from the LiDAR position, the anchor's height and the wrist at 0.85 m) are kept,
+ * for fitting the anchor's A and n (ble_calibration.js).
+ */
+function collectLidarPairs(tag, wardId, x, y, now) {
+  const anchorMap = tagReadings.get(wardId) && tagReadings.get(wardId).get(tag);
+  if (!anchorMap) return;
+  if (!lidarRssiPairs.has(wardId)) lidarRssiPairs.set(wardId, new Map());
+  const ward = lidarRssiPairs.get(wardId);
+  for (const r of anchorMap.values()) {
+    if (!r.anchor_id || now - r.timestamp > 1000 || !Number.isFinite(r.filteredRssi)) continue;
+    const z = Number.isFinite(r.z) ? r.z : 2.4;
+    const distance = Math.hypot(x - r.x, y - r.y, z - 0.85);
+    if (!ward.has(r.anchor_id)) ward.set(r.anchor_id, []);
+    const list = ward.get(r.anchor_id);
+    list.push({ rssi: r.filteredRssi, distance, device_id: r.device_id });
+    if (list.length > PAIRS_PER_ANCHOR) list.shift();
+  }
+}
+
+/**
+ * C2: the A and n each anchor of a ward would get from the readings collected while the
+ * LiDAR followed a wristband, next to the values in use. Nothing is changed here: an admin
+ * applies the proposal (POST /api/ward/calibration/apply).
+ */
+function getLidarCalibrationProposal(wardId) {
+  const ward = lidarRssiPairs.get(wardId) || new Map();
+  const pairs = [];
+  for (const [anchorId, list] of ward) for (const p of list) pairs.push({ anchor_id: anchorId, rssi: p.rssi, distance: p.distance });
+  const fit = bleCalibration.fitPathLoss(pairs);
+  const anchors = [];
+  for (const [anchorId, list] of ward) {
+    const current = getCalibration(anchorId);
+    const proposed = fit.get(anchorId) || null;
+    anchors.push({
+      anchor_id: anchorId,
+      device_id: list.length ? list[list.length - 1].device_id || null : null,
+      readings: list.length,
+      current: { A: current.A, n: current.n },
+      proposed: proposed ? { A: proposed.A, n: proposed.n, n_fitted: proposed.nFitted, fit_error_db: proposed.rmsDb } : null
+    });
+  }
+  anchors.sort((a, b) => String(a.anchor_id).localeCompare(String(b.anchor_id)));
+  return { ward_id: wardId, min_readings: bleCalibration.DEFAULTS.minCount, anchors };
 }
 
 /** The LiDAR no longer has the patient of this wristband: back to Bluetooth at once. */
@@ -807,8 +919,7 @@ function stopOfflineWatchdog() {
 
 /** A tag's cached position with the headset's or the LiDAR's position applied while fresh. */
 function withHeadsetPosition(tagId, pos, now = Date.now()) {
-  const seen = headsetPositions.fresh(tagId, now);
-  return { ...pos, ...headsetPositions.positionFields(pos, seen, lidarPositions.fresh(tagId, now)) };
+  return { ...pos, ...mapFields(tagId, pos.ward_id, pos, now) };
 }
 
 /**
@@ -877,6 +988,7 @@ function purgeTag(tagId, mac = null) {
   for (const k of keysToPurge) {
     tagSmoothedPositions.delete(k);
     tagKinematics.delete(k);
+    tagZones.delete(k);
     headsetPositions.end(k);
     lidarPositions.end(k);
 
@@ -916,6 +1028,7 @@ module.exports = {
   headsetDisconnected,
   applyLidarPosition,
   endLidarPosition,
+  getLidarCalibrationProposal,
   getWardBluetoothPositions,
   purgeTag,
   startOfflineWatchdog,

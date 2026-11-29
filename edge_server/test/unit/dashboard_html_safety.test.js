@@ -170,6 +170,8 @@ const SAFE_EXPRESSIONS = [
   /^(problemItems|otherTilesHtml)$/,
   // Phase 11 review 2: the patients still in a ward being deleted (escaped parts)
   /^peopleHtml$/,
+  // Final fixes (C2): the LiDAR calibration dialog, escaped parts or fixed markup
+  /^(proposedCell|tableBody)$/,
   /^getRadar(Signal|Battery)Html\(d\)$/,
   /^statusBadge\(d\.status\)$/, // health_monitor.js: fixed class name, escaped text
   /^isBound \|\| isAssignedWard \? `<option value="IN_USE" selected>In Use \(Currently Deployed\)<\/option>` : ''$/,

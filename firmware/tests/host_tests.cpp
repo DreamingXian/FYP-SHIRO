@@ -25,6 +25,8 @@
 #include "../shiro_wristband_vitals/pulse_estimator.h"
 #include "../shiro_wristband_vitals/shiro_packet.h"
 #include "../shiro_wristband_vitals/vitals_filter.h"
+#include "../shiro_wristband_vitals/motion_classifier.h"
+#include "../shiro_wristband_vitals/battery_gauge.h"
 #include "../shiro_lidar_node/rplidar_protocol.h"
 #include "../shiro_lidar_node/scan_frame.h"
 
@@ -56,7 +58,9 @@ struct Trace {
   uint32_t t;
   int confirmations;
 
-  explicit Trace(uint32_t start = 1000, const FallConfig& cfg = defaultFallConfig())
+  // Algorithm 3 as written in Chapter 4: these traces test the state machine itself.
+  // The wristband's V5.5 rules (short free-fall, forearm) are tested further down.
+  explicit Trace(uint32_t start = 1000, const FallConfig& cfg = thesisFallConfig())
       : detector(cfg), t(start), confirmations(0) {}
 
   Trace& hold(float g, uint32_t durationMs) {
@@ -442,8 +446,8 @@ static bool confirms(const FallDetector& d, const RecordedFall& r) {
 static void testRecordedFallValues() {
   section("stored values: every deliberate arm drop still confirmed, the three false alarms not");
   const std::vector<RecordedFall> falls = loadRecordedFalls();
-  const FallDetector now;
-  FallConfig beforeConfig = defaultFallConfig();
+  const FallDetector now(thesisFallConfig());
+  FallConfig beforeConfig = thesisFallConfig();
   beforeConfig.softImpactG = 0.0f;  // the rule until 21 Nov 2026: 0.20 g after every impact
   const FallDetector before(beforeConfig);
   int drops = 0, dropsKept = 0, falseAlarms = 0, falseRaised = 0, falseRaisedBefore = 0;
@@ -1064,6 +1068,263 @@ static void testPulseRecordings() {
 // ---------------------------------------------------------------------------
 // LiDAR node (Phase 10): RPLIDAR protocol and the scan message
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Motion state (motion_classifier.h, V5.4): synthetic 50 Hz traces
+// ---------------------------------------------------------------------------
+static uint32_t g_motionSeed = 12345;
+static float motionNoise(float sd) {   // repeatable, roughly normal (sum of uniforms)
+  float s = 0.0f;
+  for (int i = 0; i < 6; i++) {
+    g_motionSeed = g_motionSeed * 1103515245u + 12345u;
+    s += ((g_motionSeed >> 8) & 0xFFFF) / 65535.0f - 0.5f;
+  }
+  return s * sd * 1.41f;
+}
+
+/** Feeds seconds of a trace; returns the share of the last half that showed state.
+ *  forearm: g of gravity along the forearm (0.95 hanging, 0.2 seated or level; NaN: not given). */
+template <typename F>
+static float feedMotion(MotionClassifier& m, float seconds, F trace, MotionState want, float& t, float forearm = 0.95f) {
+  int n = (int)(seconds * 50.0f), hits = 0, counted = 0;
+  for (int i = 0; i < n; i++, t += 0.02f) {
+    const float g = trace(t);
+    MotionState s = m.update(g, forearm == forearm ? -forearm * g : NAN);
+    if (i >= n / 2) { counted++; if (s == want) hits++; }
+  }
+  return counted ? (float)hits / counted : 0.0f;
+}
+
+static void testMotionClassifier() {
+  section("motion state: still, walking, hand movement (V5.4, V5.5 forearm)");
+  const float pi = 3.14159265f;
+  float t = 0.0f;
+
+  // Still on a table, sensor noise only
+  MotionClassifier m;
+  CHECK(feedMotion(m, 6, [&](float) { return 1.0f + motionNoise(0.01f); }, MOTION_STATE_STATIONARY, t) > 0.99f);
+
+  // Walking at 1.8 steps a second: step jolts plus the arm's swing at half that, with noise
+  for (float steps : {1.4f, 1.8f, 2.2f}) {
+    MotionClassifier w;
+    float tw = 0.0f;
+    auto walk = [&](float x) {
+      return 1.0f + 0.18f * std::sin(2 * pi * steps * x) + 0.10f * std::sin(pi * steps * x + 0.7f) + motionNoise(0.04f);
+    };
+    CHECK(feedMotion(w, 8, walk, MOTION_STATE_WALKING, tw) > 0.9f);
+  }
+
+  // Walking with the arm held still (carrying something): small step jolts only
+  {
+    MotionClassifier w;
+    float tw = 0.0f;
+    auto steps = [&](float x) { return 1.0f + 0.09f * std::sin(2 * pi * 1.7f * x) + motionNoise(0.02f); };
+    CHECK(feedMotion(w, 8, steps, MOTION_STATE_WALKING, tw) > 0.9f);
+  }
+
+  // Hand movement without a rhythm (gestures, eating): not walking
+  {
+    MotionClassifier h;
+    float th = 0.0f;
+    float level = 1.0f;
+    auto gestures = [&](float) { level += motionNoise(0.05f); level += (1.0f - level) * 0.05f; return level + motionNoise(0.03f); };
+    float walking = feedMotion(h, 10, gestures, MOTION_STATE_WALKING, th, 0.2f);
+    CHECK(walking < 0.1f);
+    CHECK(h.state() == MOTION_STATE_HAND_MOVEMENT);
+  }
+
+  // Typing or tremor: fast (5 Hz) small movement, outside the step rhythm
+  {
+    MotionClassifier h;
+    float th = 0.0f;
+    auto typing = [&](float x) { return 1.0f + 0.08f * std::sin(2 * pi * 5.0f * x) + motionNoise(0.02f); };
+    CHECK(feedMotion(h, 8, typing, MOTION_STATE_WALKING, th, 0.2f) < 0.1f);
+  }
+
+  // V5.5: a step-like rhythm with the forearm level (eating, hand to mouth once a second)
+  {
+    MotionClassifier h;
+    float th = 0.0f;
+    auto eating = [&](float x) { return 1.0f + 0.15f * std::sin(2 * pi * 1.0f * x) + motionNoise(0.03f); };
+    CHECK(feedMotion(h, 8, eating, MOTION_STATE_WALKING, th, 0.3f) < 0.1f);
+    CHECK(h.state() == MOTION_STATE_HAND_MOVEMENT);
+    CHECK(h.forearm() > 0.25f && h.forearm() < 0.35f);
+    MotionClassifier w;   // the same rhythm with the arm hanging is walking
+    float tw = 0.0f;
+    CHECK(feedMotion(w, 8, eating, MOTION_STATE_WALKING, tw, 0.95f) > 0.9f);
+    MotionClassifier u;   // without the axis the forearm is not checked
+    float tu = 0.0f;
+    CHECK(feedMotion(u, 8, eating, MOTION_STATE_WALKING, tu, NAN) > 0.9f);
+    CHECK(u.forearm() < 0.0f);
+  }
+
+  // V5.5: the heel-strike jolts (5 per second) on top of the steps no longer hide them
+  {
+    MotionClassifier w;
+    float tw = 0.0f;
+    auto walk = [&](float x) {
+      return 1.0f + 0.15f * std::sin(2 * pi * 1.8f * x) + 0.12f * std::sin(2 * pi * 5.4f * x) + motionNoise(0.03f);
+    };
+    CHECK(feedMotion(w, 8, walk, MOTION_STATE_WALKING, tw) > 0.9f);
+  }
+
+  // Walking, then stopping: still again within 3 s; a single 0.3 s pause is not stopping
+  {
+    MotionClassifier w;
+    float tw = 0.0f;
+    auto walk = [&](float x) { return 1.0f + 0.2f * std::sin(2 * pi * 1.8f * x) + motionNoise(0.03f); };
+    feedMotion(w, 6, walk, MOTION_STATE_WALKING, tw);
+    CHECK(w.state() == MOTION_STATE_WALKING);
+    bool stillAfterPause = false;
+    for (int i = 0; i < 15; i++, tw += 0.02f) if (w.update(1.0f + motionNoise(0.01f)) != MOTION_STATE_WALKING) stillAfterPause = true;
+    CHECK(!stillAfterPause);
+    feedMotion(w, 1, walk, MOTION_STATE_WALKING, tw);
+    int samplesToStill = 0;
+    while (w.state() != MOTION_STATE_STATIONARY && samplesToStill < 500) { w.update(1.0f + motionNoise(0.01f)); samplesToStill++; tw += 0.02f; }
+    CHECK(samplesToStill <= 150);   // 3 s
+  }
+
+  // Bad samples are ignored
+  {
+    MotionClassifier b;
+    CHECK(b.update(std::nanf("")) == MOTION_STATE_STATIONARY);
+    CHECK(b.update(-1.0f) == MOTION_STATE_STATIONARY);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// V5.5: the bench recording of 28 Nov 2026 (raw accelerometer, tests/data)
+// ---------------------------------------------------------------------------
+struct BenchBlock {
+  int id;
+  std::string kind;
+  std::vector<float> x, y, z;   // g
+};
+
+// Rows "id,kind,x_mg,y_mg,z_mg"; lines starting with # and the header are skipped
+static std::vector<BenchBlock> loadBench(const char* path) {
+  std::vector<BenchBlock> out;
+  std::ifstream in(path);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#' || !(line[0] >= '0' && line[0] <= '9')) continue;
+    std::vector<std::string> f;
+    size_t start = 0;
+    while (true) {
+      const size_t comma = line.find(',', start);
+      f.push_back(line.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+      if (comma == std::string::npos) break;
+      start = comma + 1;
+    }
+    if (f.size() < 5) continue;
+    const int id = std::atoi(f[0].c_str());
+    if (out.empty() || out.back().id != id) { BenchBlock b; b.id = id; b.kind = f[1]; out.push_back(b); }
+    out.back().x.push_back(std::atoi(f[2].c_str()) / 1000.0f);
+    out.back().y.push_back(std::atoi(f[3].c_str()) / 1000.0f);
+    out.back().z.push_back(std::atoi(f[4].c_str()) / 1000.0f);
+  }
+  return out;
+}
+
+static void testForearmRule() {
+  section("V5.5 forearm rule: still after the impact, the forearm must lie flat and have turned");
+  // x runs along the forearm: hanging = (-1, 0, 0), flat = (0, 0, -1), slanted 0.35 = 20 degrees
+  struct Case { const char* what; float bx, bz; float ax, az; bool fall; };
+  const Case cases[] = {
+    { "hanging, then flat (a fall)",                -1.0f, 0.0f,  0.0f, -1.0f, true },
+    { "flat, then hanging (arm dropped standing)",   0.0f, -1.0f, -1.0f, 0.0f, false },
+    { "nearly flat, then flat (arm onto a table)",  -0.5f, -0.87f, 0.0f, -1.0f, false },
+    { "hanging, then slanted (sitting down hard)",  -1.0f, 0.0f, -0.35f, -0.94f, false },
+    { "hanging, then 0.2 g slanted (a fall)",       -1.0f, 0.0f, -0.2f, -0.98f, true },
+  };
+  for (const Case& c : cases) {
+    FallDetector d;   // defaultFallConfig: V5.5
+    uint32_t t = 1000;
+    bool confirmed = false;
+    for (int i = 0; i < 75; i++, t += 20) confirmed = d.update(1.0f, t, c.bx, 0.0f, c.bz) || confirmed;
+    confirmed = d.update(0.3f, t, -0.3f, 0.0f, 0.0f) || confirmed; t += 20;          // one sample of free-fall
+    for (int i = 0; i < 2; i++, t += 20) confirmed = d.update(8.0f, t, 8.0f * c.ax, 0.0f, 8.0f * c.az) || confirmed;
+    for (int i = 0; i < 150; i++, t += 20) confirmed = d.update(1.01f, t, 1.01f * c.ax, 0.0f, 1.01f * c.az) || confirmed;
+    std::printf("  %-45s %s (forearm %.2f, turned %.0f deg)\n", c.what, confirmed ? "FALL" : "no alarm",
+                d.lastCheck().forearmLevel, d.lastCheck().turnDeg);
+    CHECK(confirmed == c.fall);
+    CHECK(d.lastCheck().outcome == (c.fall ? FALL_CHECK_CONFIRMED : FALL_CHECK_FOREARM));
+  }
+  {  // without the axes the rule is skipped (the old update), so a fall is not lost
+    FallDetector d;
+    uint32_t t = 1000;
+    bool confirmed = false;
+    for (int i = 0; i < 75; i++, t += 20) confirmed = d.update(1.0f, t) || confirmed;
+    confirmed = d.update(0.3f, t) || confirmed; t += 20;
+    for (int i = 0; i < 2; i++, t += 20) confirmed = d.update(8.0f, t) || confirmed;
+    for (int i = 0; i < 150; i++, t += 20) confirmed = d.update(1.01f, t) || confirmed;
+    CHECK(confirmed);
+    CHECK(d.lastCheck().forearmLevel < 0.0f);
+  }
+  {  // the thesis configuration does not apply the rule
+    FallDetector d(thesisFallConfig());
+    CHECK(!d.config().orientationRule);
+    CHECK(defaultFallConfig().orientationRule);
+    CHECK(nearly(defaultFallConfig().freefallG, 0.60f));
+    CHECK(defaultFallConfig().freefallMinMs == 20);
+  }
+}
+
+static void testBenchFalls() {
+  section("V5.5 bench recording 28 Nov 2026: 5 falls from kneeling, 19 arm drops / hard sits");
+  const std::vector<BenchBlock> blocks = loadBench("data/fall_bench_2026-11-28.csv");
+  CHECK(blocks.size() == 24);
+  int falls = 0, fallsFound = 0, others = 0, othersRaised = 0, fallsThesis = 0, othersThesis = 0;
+  for (const BenchBlock& b : blocks) {
+    FallDetector v55;
+    FallDetector thesis(thesisFallConfig());
+    bool a = false, th = false;
+    uint32_t t = 5000;
+    for (size_t i = 0; i < b.x.size(); i++, t += 20) {
+      const float g = std::sqrt(b.x[i] * b.x[i] + b.y[i] * b.y[i] + b.z[i] * b.z[i]);
+      a = v55.update(g, t, b.x[i], b.y[i], b.z[i]) || a;
+      th = thesis.update(g, t) || th;
+    }
+    const FallCheck& c = v55.lastCheck();
+    std::printf("  %2d %-18s V5.5 %-8s thesis %-8s | lowest %.2f g, impact %5.1f g, motion %.3f g, forearm %.2f, turned %3.0f deg\n",
+                b.id, b.kind.c_str(), a ? "FALL" : "-", th ? "FALL" : "-", c.lowestG, c.impactG, c.motionG,
+                c.forearmLevel, c.turnDeg);
+    if (b.kind == "FALL") { falls++; if (a) fallsFound++; if (th) fallsThesis++; }
+    else { others++; if (a) othersRaised++; if (th) othersThesis++; }
+  }
+  std::printf("  V5.5: %d of %d falls found, %d of %d others raised. Algorithm 3 as before: %d falls, %d others\n",
+              fallsFound, falls, othersRaised, others, fallsThesis, othersThesis);
+  CHECK(falls == 5);
+  CHECK(others == 19);
+  CHECK(fallsFound == falls);
+  CHECK(othersRaised == 0);
+  CHECK(fallsThesis == 0);      // the recording really shows the problem of the 150 ms free-fall
+  CHECK(othersThesis == 1);     // and the false alarm of the hard sit
+}
+
+static void testBenchMotion() {
+  section("V5.5 bench recording 28 Nov 2026: walking against seated movement");
+  const std::vector<BenchBlock> blocks = loadBench("data/motion_bench_2026-11-28.csv");
+  CHECK(blocks.size() == 9);
+  for (const BenchBlock& b : blocks) {
+    MotionClassifier m;
+    int counted = 0, walking = 0, still = 0;
+    for (size_t i = 0; i < b.x.size(); i++) {
+      const float g = std::sqrt(b.x[i] * b.x[i] + b.y[i] * b.y[i] + b.z[i] * b.z[i]);
+      const MotionState s = m.update(g, b.x[i]);
+      if (i < 150) continue;   // the first 3 s: the window fills and the state settles
+      counted++;
+      if (s == MOTION_STATE_WALKING) walking++;
+      if (s == MOTION_STATE_STATIONARY) still++;
+    }
+    const int walkPct = counted ? walking * 100 / counted : 0, stillPct = counted ? still * 100 / counted : 0;
+    std::printf("  %d %-5s walking %3d %%, still %3d %%\n", b.id, b.kind.c_str(), walkPct, stillPct);
+    if (b.kind == "WALK") CHECK(walkPct >= 85);
+    if (b.kind == "STILL") CHECK(stillPct >= 95);
+    if (b.kind == "MOVE") CHECK(walkPct <= 15);
+  }
+}
+
 static void testLidarDescriptors() {
   section("LiDAR: answer descriptors, health and info");
   rplidar::Descriptor d;
@@ -1198,6 +1459,201 @@ static void testLidarFrame() {
   CHECK(scanframe::pack(turn, 0, 0, 0, out, scanframe::FRAME_SIZE - 1) == 0);
 }
 
+// ---------------------------------------------------------------------------
+// V5.6 battery level (battery_gauge.h)
+// ---------------------------------------------------------------------------
+// A battery read once a second: the voltage it would have without a charger (`rest`),
+// plus what the charger or the settling adds, plus ADC noise of +/-0.02 V.
+struct BatterySim {
+  BatteryGauge g;
+  uint32_t t = 1000;
+  uint32_t seed = 12345u;
+  int lowest = 1000, highest = -1, rises = 0, falls = 0;
+  float noise() {
+    seed = seed * 1664525u + 1013904223u;
+    return ((float)(seed >> 8) / 16777216.0f - 0.5f) * 0.04f;
+  }
+  void resetRange() { lowest = 1000; highest = -1; rises = 0; falls = 0; }
+  // `volts(s)` gives the battery voltage s seconds into this stretch
+  template <class F>
+  void run(int seconds, bool usb, F volts) {
+    for (int s = 0; s < seconds; s++, t += 1000) {
+      const int before = g.percent();
+      g.update(volts((float)s) + noise(), usb, t);
+      const int p = g.percent();
+      if (p > before) rises++;
+      if (p < before) falls++;
+      if (p < lowest) lowest = p;
+      if (p > highest) highest = p;
+    }
+  }
+};
+
+static void testBatteryCharging() {
+  section("V5.6 battery: plug in at 7 %, charge 48 min, unplug (the case of 29 Nov 2026)");
+  BatterySim b;
+  const float start = 3.41f, perSecond = 0.245f / (48.0f * 60.0f), riseV = 0.09f;
+  b.run(120, false, [&](float) { return start; });
+  const int beforePlug = b.g.percent();
+  CHECK(beforePlug >= 6 && beforePlug <= 8);
+  CHECK(!b.g.isCharging());
+
+  // Plugged in: the charger adds 0.09 V at once (the old level jumped 7 -> 13 %)
+  b.resetRange();
+  b.run(180, true, [&](float s) { return start + s * perSecond + riseV; });
+  std::printf("  plugged in: %d %% before, at most %d %% in the first 3 min (old: %d %%), rise %.3f V measured %d\n",
+              beforePlug, b.highest, batteryPercentFromVoltage(start + riseV), b.g.chargeRise(),
+              b.g.chargeRiseMeasured() ? 1 : 0);
+  CHECK(b.g.isCharging());
+  CHECK(b.highest <= beforePlug + 2);
+  CHECK(b.g.chargeRiseMeasured());
+  CHECK(nearly(b.g.chargeRise(), riseV, 0.02f));
+
+  b.resetRange();
+  const float at3 = start + 180.0f * perSecond;
+  b.run(45 * 60, true, [&](float s) { return at3 + s * perSecond + riseV; });
+  const float restEnd = start + 48.0f * 60.0f * perSecond;   // 3.655 V: 31 %
+  const int atUnplug = b.g.percent();
+  std::printf("  after 48 min: %d %% shown, the battery %d %% (old: %d %%)\n", atUnplug,
+              batteryPercentFromVoltage(restEnd), batteryPercentFromVoltage(restEnd + riseV));
+  CHECK(b.falls == 0);
+  // Never ahead of the battery by more than 3 %; behind by the charger's rate limit at most
+  CHECK(atUnplug >= batteryPercentFromVoltage(restEnd) - 9 && atUnplug <= batteryPercentFromVoltage(restEnd) + 3);
+
+  // Unplugged: the voltage drops at once and settles for minutes (old: 50 -> 36 -> 31 %)
+  b.resetRange();
+  b.run(5 * 60, false, [&](float s) {
+    return restEnd - s * (0.001f / 60.0f) + 0.025f * std::exp(-s / 90.0f);
+  });
+  std::printf("  5 min after unplugging: %d %% to %d %% (lowest %d %%)\n", atUnplug, b.g.percent(), b.lowest);
+  CHECK(!b.g.isCharging());
+  CHECK(b.rises == 0);
+  CHECK(atUnplug - b.lowest <= 2);
+
+  // Held back by the charging limit: 30 min after charging (the cell settled) the level
+  // catches up with the battery, once
+  b.resetRange();
+  const float at5 = restEnd - 5.0f * 0.001f;
+  b.run(40 * 60, false, [&](float s) { return at5 - s * (0.001f / 60.0f); });
+  const int realAfter = batteryPercentFromVoltage(at5 - 40.0f * 0.001f);
+  std::printf("  45 min after unplugging: %d %% shown, the battery %d %% (%d rise)\n", b.g.percent(), realAfter, b.rises);
+  CHECK(b.rises <= 1);
+  CHECK(std::abs(b.g.percent() - realAfter) <= 2);
+}
+
+static void testBatteryChargingBuildUp() {
+  section("V5.6 battery: the cell's own rise builds up while charging (the case of 29 Nov 2026, 01:54)");
+  // 12 % at the plug-in, an hour on the cable, the battery really at about 36 % after it.
+  // The charging voltage: the battery + the charger's step 0.09 V + the cell's own rise,
+  // which builds up to 0.12 V (15 min) and goes away after the cable is pulled (10 min).
+  // V5.6 as first flashed followed it to 57 % and then fell 1 % a minute.
+  BatterySim b;
+  const float start = 3.48f, end = 3.68f, minutes = 61.0f;
+  const float perSecond = (end - start) / (minutes * 60.0f);
+  b.run(120, false, [&](float) { return start; });
+  const int beforePlug = b.g.percent();
+  b.resetRange();
+  b.run((int)(minutes * 60), true, [&](float s) {
+    return start + s * perSecond + 0.09f + 0.12f * (1.0f - std::exp(-s / 900.0f));
+  });
+  const int atUnplug = b.g.percent();
+  const int real = batteryPercentFromVoltage(end);
+  std::printf("  charged an hour: %d %% -> %d %% shown, the battery %d %%, the voltage said %d %%\n",
+              beforePlug, atUnplug, real, batteryPercentFromVoltage(end + 0.12f));
+  CHECK(b.falls == 0);
+  CHECK(atUnplug <= real + 3);
+  CHECK(atUnplug >= real - 5);
+  b.resetRange();
+  b.run(20 * 60, false, [&](float s) { return end + 0.12f * std::exp(-s / 600.0f); });
+  std::printf("  20 min after unplugging: %d %% to %d %%\n", atUnplug, b.g.percent());
+  CHECK(b.rises == 0);
+  CHECK(atUnplug - b.lowest <= 3);
+}
+
+static void testBatteryNoiseAndDrain() {
+  section("V5.6 battery: noise, a normal drain, an empty battery");
+  {  // Steady at 3.85 V with noise and a dip of 0.15 V every 7 s (radio bursts): the level stays
+    BatterySim b;
+    uint32_t n = 0;
+    b.run(30, false, [&](float) { return 3.85f; });
+    b.resetRange();
+    b.run(30 * 60, false, [&](float) { return (n++ % 7 == 0) ? 3.70f : 3.85f; });
+    std::printf("  steady 3.85 V for 30 min with dips: %d to %d %%\n", b.lowest, b.highest);
+    CHECK(b.highest - b.lowest <= 1);
+  }
+  {  // 3.95 V to 3.55 V in two hours: follows, never up
+    BatterySim b;
+    b.run(30, false, [&](float) { return 3.95f; });
+    b.resetRange();
+    const float drop = 0.40f / 7200.0f;
+    b.run(7200, false, [&](float s) { return 3.95f - s * drop; });
+    std::printf("  3.95 -> 3.55 V in 2 h: %d %% at the end, the battery %d %%\n", b.g.percent(),
+                batteryPercentFromVoltage(3.55f));
+    CHECK(b.rises == 0);
+    CHECK(std::abs(b.g.percent() - batteryPercentFromVoltage(3.55f)) <= 4);
+  }
+  {  // Nearly empty: 3.40 V to 3.30 V in 8 minutes; the level reaches 0 soon after
+    BatterySim b;
+    b.run(30, false, [&](float) { return 3.40f; });
+    b.run(8 * 60, false, [&](float s) { return 3.40f - s * (0.10f / 480.0f); });
+    b.run(2 * 60, false, [&](float) { return 3.29f; });
+    std::printf("  empty battery: %d %% shown\n", b.g.percent());
+    CHECK(b.g.percent() <= 1);
+  }
+}
+
+static void testBatteryChargerAndStart() {
+  section("V5.6 battery: a plain charger (no USB data), start on the cable, bad readings");
+  {
+    BatterySim b;
+    b.run(120, false, [&](float) { return 3.70f; });
+    const int before = b.g.percent();
+    b.run(10, false, [&](float) { return 3.79f; });     // the charger's step
+    CHECK(b.g.isCharging());
+    b.run(30, false, [&](float) { return 3.79f; });
+    CHECK(b.g.chargeRiseMeasured());
+    CHECK(nearly(b.g.chargeRise(), 0.09f, 0.02f));
+    CHECK(b.g.percent() <= before + 1);
+    b.run(30, false, [&](float) { return 3.70f; });     // pulled
+    CHECK(!b.g.isCharging());
+  }
+  {  // Started on the PC cable: the step was not seen, the default rise applies
+    BatterySim b;
+    b.run(60, true, [&](float) { return 3.50f; });
+    CHECK(b.g.isCharging());
+    CHECK(!b.g.chargeRiseMeasured());
+    CHECK(nearly(b.g.chargeRise(), BatteryGauge::DEFAULT_CHARGE_RISE, 0.001f));
+    CHECK(b.g.percent() == batteryPercentFromVoltage(3.50f - BatteryGauge::DEFAULT_CHARGE_RISE) ||
+          std::abs(b.g.percent() - batteryPercentFromVoltage(3.50f - BatteryGauge::DEFAULT_CHARGE_RISE)) <= 1);
+  }
+  {  // V5.7: restarted 10 min after charging at 39 %; the voltage still says 48 % (29 Nov 2026)
+    BatterySim b;
+    b.g.restoreLevel(39, b.t);
+    b.run(1, false, [&](float) { return 3.73f; });   // the first reading (from 0 to the level)
+    b.resetRange();
+    b.run(30 * 60, false, [&](float s) { return 3.66f + 0.07f * std::exp(-(s + 1.0f) / 600.0f); });
+    std::printf("  restart after charging: kept 39 %%, the voltage said %d %%: %d to %d %% shown\n",
+                batteryPercentFromVoltage(3.73f), b.lowest, b.highest);
+    CHECK(b.highest <= 39);
+    CHECK(b.rises == 0);
+  }
+  {  // A kept level above an emptier battery: the voltage's level
+    BatterySim b;
+    b.g.restoreLevel(80, b.t);
+    b.run(30, false, [&](float) { return 3.60f; });
+    CHECK(b.g.percent() <= batteryPercentFromVoltage(3.60f) + 1);
+  }
+  {  // Not battery readings are ignored
+    BatterySim b;
+    b.run(30, false, [&](float) { return 3.85f; });
+    const int p = b.g.percent();
+    b.g.update(NAN, false, b.t);
+    b.g.update(0.0f, false, b.t + 1000);
+    b.g.update(6.0f, false, b.t + 2000);
+    CHECK(b.g.percent() == p);
+  }
+}
+
 int main() {
   std::printf("SHIRO firmware logic tests\n");
   testSelfTest();
@@ -1231,6 +1687,14 @@ int main() {
   testPulseSpo2();
   testPulseRecordings();
   testPacketHeaderCopies();
+  testMotionClassifier();
+  testForearmRule();
+  testBenchFalls();
+  testBenchMotion();
+  testBatteryCharging();
+  testBatteryChargingBuildUp();
+  testBatteryNoiseAndDrain();
+  testBatteryChargerAndStart();
   testLidarDescriptors();
   testLidarSamples();
   testLidarStream();

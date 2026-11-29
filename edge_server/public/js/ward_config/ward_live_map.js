@@ -314,6 +314,15 @@
     if (pos.source === 'LIDAR' && pos.lidarHeld && pos.lidarInBed) {
       const bed = beds.find(b => inRect(bedRect(b), pos.x, pos.y, 0.5));
       main = `🛏 In bed${bed ? ` (${bedName(bed)})` : ''}`;
+    } else if (pos.zoneType) {
+      // Final fixes B6: the zone from the edge server, which changes only after the patient
+      // stayed in the new zone for 3 s (Bluetooth) or 1 s (LiDAR, headset): no flicker at an edge
+      const bed = pos.zoneType === 'BED' ? beds.find(b => String(b.bed_code || b.bed_id) === pos.zoneLabel) : null;
+      main = pos.zoneType === 'DOOR' ? '🚪 At the door'
+        : pos.zoneType === 'BED' ? `By ${bed ? bedName(bed) : pos.zoneLabel}${own && bed === own ? ' (own bed)' : ''}`
+          : pos.zoneType === 'OUTSIDE' ? 'Outside the room (estimate)'
+            : 'In the room';
+      if (pos.source === 'LIDAR' && pos.lidarHeld) main = `⏸ ${main}, not seen just now`;
     } else if (inRect(doorRect(activeWard), pos.x, pos.y)) {
       main = '🚪 At the door';
     } else {
@@ -323,7 +332,7 @@
     }
     const sub = pos.source === 'HEADSET' ? 'Seen by a headset'
       : pos.source === 'LIDAR' ? (pos.lidarHeld ? 'Where the LiDAR last saw them' : 'Seen by the LiDAR (about ±0.1 m)')
-        : 'Estimated from Bluetooth (about ±1 m)';
+        : `Estimated from Bluetooth (about ±${Number.isFinite(pos.uncertaintyM) ? pos.uncertaintyM.toFixed(1) : '1'} m: the circle on the map)`;
     return { main, sub };
   }
 
@@ -537,6 +546,30 @@
   // Active mode throttle cache per tag: tagId -> timestamp
   const lastActiveTriggers = new Map();
 
+  /** The length chosen next to the live button, in seconds (2 min when none). */
+  function chosenLiveSeconds() {
+    const sel = document.getElementById('live-map-live-duration');
+    const s = sel ? Number(sel.value) : 120;
+    return Number.isFinite(s) && s >= 30 && s <= 600 ? s : 120;
+  }
+
+  /** Live vitals running for this wristband now (asked for here, or after a fall). */
+  function isLiveNow(tagId, now = Date.now()) {
+    const v = (tagId && liveVitals.get(tagId)) || {};
+    return !!(v.active && (!v.activeUntil || v.activeUntil > now));
+  }
+
+  /** B3: live vitals stop before their time (through the anchor that hears the wristband best). */
+  function stopActiveModeForTag(tagId) {
+    if (!tagId || !window.wsClient) return;
+    const subject = trackedSubjects.find(s => s.device_id === tagId);
+    window.wsClient.send(JSON.stringify({
+      action: 'SET_PASSIVE_MODE',
+      data: { tagId: tagId, targetMac: subject?.mac_address || null }
+    }));
+    if (window.showToast) window.showToast(`Stopping live vitals for ${subject?.full_name || tagId}…`, 'info');
+  }
+
   function triggerActiveModeForTag(tagId, force = false) {
     if (!tagId || !window.wsClient) return;
 
@@ -555,7 +588,7 @@
       data: {
         tagId: tagId,
         targetMac: targetMac,
-        duration: 120
+        duration: force ? chosenLiveSeconds() : 120
       }
     }));
 
@@ -644,12 +677,14 @@
     const btn = document.getElementById('live-map-btn-activate-stream');
     if (btn) {
       const left = vitals.activeUntil ? Math.round((vitals.activeUntil - now) / 1000) : 0;
-      if (vitals.active && left > 0) {
-        btn.innerText = `● Live: ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left`;
-      } else if (vitals.active || vitals.motion === 'FALL_EMERGENCY') {
-        btn.innerText = '● Live now';
+      if (vitals.motion === 'FALL_EMERGENCY') {
+        btn.innerText = '● Live (fall alert)';
+      } else if (vitals.active && left > 0) {
+        btn.innerText = `■ Stop live (${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left)`;
+      } else if (vitals.active) {
+        btn.innerText = '■ Stop live';
       } else {
-        btn.innerText = '▶ Live vitals for 2 min';
+        btn.innerText = '▶ Live vitals';
       }
       btn.disabled = !tagId;
     }
@@ -657,6 +692,12 @@
     // A wristband that stopped sending can be taken off the map
     const offlineActionEl = document.getElementById('live-map-offline-actions');
     if (offlineActionEl) offlineActionEl.style.display = tagId && pos && isPosOffline(pos, now) ? 'block' : 'none';
+
+    // Activity from the wristband (V5.5: walking from the step rhythm with the arm hanging)
+    const ACTIVITY_TEXT = { STATIONARY: 'Still', HAND_MOVEMENT: 'Moving hands', WALKING: 'Walking', FALL_EMERGENCY: 'FALL' };
+    const activity = vitals.motion || (pos && pos.motion_state);
+    setText('live-map-val-activity', activity ? (ACTIVITY_TEXT[activity] || String(activity).toLowerCase()) : '--');
+
 
     // Technician details
     setText('live-map-val-coords', pos && pos.x !== undefined ? `(${pos.x.toFixed(2)} m, ${pos.y.toFixed(2)} m), ${pos.source || 'BLE'}` : '--');
@@ -706,7 +747,9 @@
     const btnActiveStream = document.getElementById('live-map-btn-activate-stream');
     if (btnActiveStream) {
       btnActiveStream.onclick = () => {
-        if (selectedTagId) {
+        if (selectedTagId && isLiveNow(selectedTagId)) {
+          stopActiveModeForTag(selectedTagId);
+        } else if (selectedTagId) {
           triggerActiveModeForTag(selectedTagId, true);
         } else {
           if (window.showToast) window.showToast('Please select a patient or wristband first.', 'warning');
@@ -834,7 +877,19 @@
         const dist = Math.sqrt(dx * dx + dy * dy);
 
         if (dist > 0.001) {
-          if (pos.motion_state === 'STATIONARY' || pos.status === 'OFFLINE') {
+          if (pos.source === 'LIDAR' || pos.source === 'HEADSET') {
+            // Final fixes 2: seen by the LiDAR or a headset (about 0.1 m): follow at once, at up to
+            // 4 m/s (the walking limits below are for the noisy Bluetooth estimate; the wristband
+            // may lie still on a table while the LiDAR follows the patient walking)
+            const maxStep = 4.0 * dt;
+            if (dist <= maxStep) {
+              pos.x = pos.targetX;
+              pos.y = pos.targetY;
+            } else {
+              pos.x += (dx / dist) * maxStep;
+              pos.y += (dy / dist) * maxStep;
+            }
+          } else if (pos.motion_state === 'STATIONARY' || pos.status === 'OFFLINE') {
             // Settle to locked coordinate smoothly (max 0.45 m/s)
             const maxStep = 0.45 * dt;
             if (dist <= maxStep) {
@@ -1380,6 +1435,23 @@
       const subject = trackedSubjects.find(s => s.device_id === tagId);
       const r = Math.max(15, 0.225 * t.scale);
       ctx.save();
+
+      // B6: where the patient may be. The circle holds about 2 of 3 positions (Bluetooth 1 m,
+      // measured by replaying the position tests); LiDAR and headset are nearly exact
+      if (!off && pos.source === 'BLE' && Number.isFinite(pos.uncertaintyM)) {
+        const ur = pos.uncertaintyM * t.scale;
+        if (ur > r + 2) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, ur, 0, Math.PI * 2);
+          ctx.fillStyle = isSelected ? 'rgba(37, 99, 235, 0.10)' : 'rgba(100, 116, 139, 0.07)';
+          ctx.fill();
+          ctx.setLineDash([5, 5]);
+          ctx.strokeStyle = isSelected ? 'rgba(37, 99, 235, 0.45)' : 'rgba(100, 116, 139, 0.30)';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
 
       // The Bluetooth estimate: only for the chosen patient, when the LiDAR or a headset gives the position
       if (isSelected && !off && (pos.source === 'LIDAR' || pos.source === 'HEADSET') && pos.bleX !== undefined && pos.bleY !== undefined) {
@@ -1941,9 +2013,14 @@
     }
 
     const durationSec = 10;
-    let remainingMs = durationSec * 1000;
     const progressBar = document.getElementById('cal-progress-bar');
     const countdownText = document.getElementById('cal-countdown-text');
+    // Final fixes 2: the bar starts empty every time (it kept 100 % from the last run)
+    if (progressBar) {
+      progressBar.style.transition = 'none';
+      progressBar.style.width = '0%';
+    }
+    if (countdownText) countdownText.innerText = 'Starting...';
 
     // Call server to start calibration window
     try {
@@ -1969,20 +2046,26 @@
       return;
     }
 
-    // Run 100ms countdown timer
+    // Final fixes 2: the bar fills by one linear CSS transition over the whole window, so it
+    // moves smoothly whatever the page is busy with (the map is redrawn all the time); the
+    // countdown text is worked out from the clock, not by counting timer ticks, which fell behind.
+    const totalMs = durationSec * 1000;
+    const startedAt = performance.now();
+    if (progressBar) {
+      void progressBar.offsetWidth;   // apply the empty bar before the transition starts
+      progressBar.style.transition = `width ${totalMs}ms linear`;
+      progressBar.style.width = '100%';
+    }
+    if (countdownText) countdownText.innerText = `${durationSec.toFixed(1)}s remaining`;
     calibrationCountdownInterval = setInterval(() => {
-      remainingMs -= 100;
+      const remainingMs = Math.max(0, totalMs - (performance.now() - startedAt));
       if (remainingMs <= 0) {
-        remainingMs = 0;
         clearInterval(calibrationCountdownInterval);
         calibrationCountdownInterval = null;
-        if (progressBar) progressBar.style.width = '100%';
         if (countdownText) countdownText.innerText = '0.0s - Computing results...';
         setTimeout(fetchCalibrationResults, 600);
-      } else {
-        const pct = Math.min(100, Math.round(((durationSec * 1000 - remainingMs) / (durationSec * 1000)) * 100));
-        if (progressBar) progressBar.style.width = `${pct}%`;
-        if (countdownText) countdownText.innerText = `${(remainingMs / 1000).toFixed(1)}s remaining`;
+      } else if (countdownText) {
+        countdownText.innerText = `${(remainingMs / 1000).toFixed(1)}s remaining`;
       }
     }, 100);
   };
@@ -2045,6 +2128,69 @@
     }
   }
 
+  // KEY LOGIC (C2): Bluetooth calibration from the LiDAR. While the LiDAR follows a
+  // wristband the server knows the true distance to every anchor, so it can propose each
+  // anchor's A (and n, when the room is large enough to see it). The admin sees the values
+  // in use next to the proposal and applies them with the same endpoint as the landmark
+  // calibration (stored per anchor, used at once).
+  window.openLidarCalibration = async function() {
+    if (!activeWard) return;
+    let data;
+    try {
+      const res = await fetch(`/api/ward/calibration/from-lidar?ward_id=${encodeURIComponent(activeWard.ward_id)}`);
+      data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || `HTTP ${res.status}`);
+    } catch (err) {
+      if (window.showToast) window.showToast(`Could not get the LiDAR calibration: ${err.message}`, 'danger');
+      return;
+    }
+    const ready = (data.anchors || []).filter(a => a.proposed);
+    const rows = (data.anchors || []).map(a => {
+      const proposedCell = a.proposed
+        ? `<strong>${escapeHtml(a.proposed.A)} dBm / ${escapeHtml(a.proposed.n)}</strong>${a.proposed.n_fitted ? '' : ' (n kept)'}`
+        : `not enough yet (${escapeHtml(data.min_readings)} needed)`;
+      return `<tr>
+        <td>${escapeHtml(a.anchor_id)}</td>
+        <td style="text-align:right">${escapeHtml(a.readings)}</td>
+        <td style="text-align:right">${escapeHtml(a.current.A)} dBm / ${escapeHtml(a.current.n)}</td>
+        <td style="text-align:right">${proposedCell}</td>
+      </tr>`;
+    }).join('');
+    const tableBody = rows || '<tr><td colspan="4">No readings yet: is the LiDAR following a wristband in this ward?</td></tr>';
+    const html = `<p style="margin:0 0 10px">Readings collected while the LiDAR followed a wristband in ${escapeHtml(activeWard.ward_id)} (since the server started). Walk around the room with a wristband for a few minutes first. <em>n kept</em>: the distances in this room vary too little to measure n, so only A is corrected.</p>
+      <table class="table" style="width:100%;font-size:13px"><thead><tr><th>Anchor</th><th style="text-align:right">Readings</th><th style="text-align:right">In use (A / n)</th><th style="text-align:right">Proposed (A / n)</th></tr></thead>
+      <tbody>${tableBody}</tbody></table>`;
+    window.showModal({
+      title: '📡 Bluetooth calibration from the LiDAR',
+      customHtml: html,
+      isWide: true,
+      confirmText: ready.length ? `Apply to ${ready.length} anchor${ready.length > 1 ? 's' : ''}` : 'Close',
+      cancelText: ready.length ? 'Cancel' : null,
+      onConfirm: async () => {
+        if (!ready.length) return;
+        try {
+          const res = await fetch('/api/ward/calibration/apply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ward_id: activeWard.ward_id,
+              calibrations: ready.map(a => ({ anchor_id: a.anchor_id, device_id: a.device_id || undefined, A: a.proposed.A, n: a.proposed.n }))
+            })
+          });
+          const out = await res.json();
+          if (!res.ok || !out.success) throw new Error(out.error || `HTTP ${res.status}`);
+          ready.forEach(a => {
+            const found = (activeWard.anchors || []).find(x => x.anchor_id === a.anchor_id);
+            if (found) { found.calibrated_a = a.proposed.A; found.calibrated_n = a.proposed.n; }
+          });
+          if (window.showToast) window.showToast(`✅ Calibration from the LiDAR applied to ${ready.length} anchor(s).`, 'success', 3500);
+        } catch (err) {
+          if (window.showToast) window.showToast(`Failed to apply: ${err.message}`, 'danger');
+        }
+      }
+    });
+  };
+
   window.applyCalibrationResults = async function() {
     if (!activeWard || !Array.isArray(calibrationResults)) return;
 
@@ -2102,6 +2248,11 @@
     if (calibrationCountdownInterval) {
       clearInterval(calibrationCountdownInterval);
       calibrationCountdownInterval = null;
+    }
+    const bar = document.getElementById('cal-progress-bar');
+    if (bar) {
+      bar.style.transition = 'none';
+      bar.style.width = '0%';
     }
     const stepSetup = document.getElementById('cal-step-setup');
     const stepProg = document.getElementById('cal-step-progress');
@@ -2365,7 +2516,11 @@
       lidarHeld: !!msg.lidar_held,
       lidarInBed: !!msg.lidar_in_bed,
       bleX: msg.has_ble ? msg.ble_x : undefined,
-      bleY: msg.has_ble ? msg.ble_y : undefined
+      bleY: msg.has_ble ? msg.ble_y : undefined,
+      // Final fixes B6: the zone shown (with hysteresis, server side) and how sure the position is
+      zoneLabel: typeof msg.zone_label === 'string' ? msg.zone_label : undefined,
+      zoneType: typeof msg.zone_type === 'string' ? msg.zone_type : undefined,
+      uncertaintyM: Number.isFinite(msg.uncertainty_m) ? msg.uncertainty_m : undefined
     };
     const existing = liveTagPositions.get(tagId);
     if (!existing) {
@@ -2428,7 +2583,20 @@
         liveVitals.set(msg.tag_id, v);
       }
     });
+    window.wsClient.on('ACTIVE_MODE_ENDED', (msg) => {
+      if (!msg.tag_id) return;
+      const v = liveVitals.get(msg.tag_id) || {};
+      v.activeUntil = Date.now();
+      liveVitals.set(msg.tag_id, v);
+      lastActiveTriggers.delete(msg.tag_id);
+      if (isLiveMapActive && window.showToast) window.showToast(`Live vitals stopped (through ${msg.via_anchor || 'the nearest anchor'}). The wristband goes back to a reading every 3 minutes.`, 'success');
+      updateTelemetryCard();
+    });
     window.wsClient.on('ERROR', (msg) => {
+      if (msg.action === 'SET_PASSIVE_MODE') {
+        if (window.showToast) window.showToast(`Live vitals not stopped: ${msg.error}`, 'warning');
+        return;
+      }
       if (msg.action !== 'SET_ACTIVE_MODE') return;
       // Refused: allow the next selection to try again at once
       lastActiveTriggers.clear();

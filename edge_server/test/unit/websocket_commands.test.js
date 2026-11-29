@@ -14,15 +14,20 @@ describe('1 Hz activation (SET_ACTIVE_MODE)', () => {
   test('the command of the live map is accepted', () => {
     assert.deepEqual(
       validateCommand({ action: 'SET_ACTIVE_MODE', data: { tagId: 'TAG-002', targetMac: '58:e6:c5:1b:80:4e', duration: 60 } }),
-      { action: 'SET_ACTIVE_MODE', tagId: 'TAG-002', targetMac: '58:E6:C5:1B:80:4E', duration: 120 }
+      { action: 'SET_ACTIVE_MODE', tagId: 'TAG-002', targetMac: '58:E6:C5:1B:80:4E', duration: 60 }
     );
+  });
+
+  test('without a length, live vitals run 2 minutes', () => {
+    assert.equal(validateCommand({ action: 'SET_ACTIVE_MODE', tag_id: 'TAG-002' }).duration, 120);
+    assert.equal(validateCommand({ action: 'SET_ACTIVE_MODE', tag_id: 'TAG-002', duration: 600 }).duration, 600);
   });
 
   test('a wristband that is not enrolled is named by its MAC address', () => {
     const cmd = validateCommand({ action: 'SET_ACTIVE_MODE', tag_id: '58:E6:C5:1B:80:4E' });
     assert.equal(cmd.tagId, '58:E6:C5:1B:80:4E');
     assert.equal(cmd.targetMac, null);
-    assert.equal(cmd.duration, 120, 'the wristband\'s own length (firmware V5.3), whatever was asked');
+    assert.equal(cmd.duration, 120, 'the default length');
   });
 
   test('a command without a wristband is refused: no wristband is assumed', () => {
@@ -35,6 +40,20 @@ describe('1 Hz activation (SET_ACTIVE_MODE)', () => {
     refuses({ action: 'SET_ACTIVE_MODE', tag_id: 'TAG-002', target_mac: 'FF:FF' }, 'target_mac');
     refuses({ action: 'SET_ACTIVE_MODE', tag_id: 'TAG-002', duration: 100000 }, 'duration');
     refuses({ action: 'SET_ACTIVE_MODE', tag_id: 'TAG-002', duration: 'long' }, 'duration');
+    refuses({ action: 'SET_ACTIVE_MODE', tag_id: 'TAG-002', duration: 10 }, 'duration');
+  });
+});
+
+describe('stopping live vitals (SET_PASSIVE_MODE)', () => {
+  test('the stop command names the wristband', () => {
+    assert.deepEqual(
+      validateCommand({ action: 'SET_PASSIVE_MODE', data: { tagId: 'TAG-002', targetMac: '58:e6:c5:1b:80:4e' } }),
+      { action: 'SET_PASSIVE_MODE', tagId: 'TAG-002', targetMac: '58:E6:C5:1B:80:4E' }
+    );
+  });
+  test('without a wristband, or with a bad one, it is refused', () => {
+    refuses({ action: 'SET_PASSIVE_MODE' }, 'tag_id');
+    refuses({ action: 'SET_PASSIVE_MODE', tag_id: '<img src=x>' }, 'tag_id');
   });
 });
 
