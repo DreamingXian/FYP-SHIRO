@@ -65,12 +65,13 @@ describe('leaving through the door (LiDAR linker)', () => {
     assert.deepEqual(r.exits, [], 'only once');
   });
 
-  test('lost in the middle of the room: held for 10 s, then Bluetooth, no exit', () => {
+  test('lost in the middle of the room: held (final fixes 2: with no time limit), no exit', () => {
     const l = createLidarLinker();
     run(l, 0, 2000, standAt(MIDDLE), band(0.9, 1.7));
     const r = run(l, 2000, 15000, () => [], band(0.9, 1.7));
     assert.deepEqual(r.exits, []);
     assert.equal(l.leftAt('TAG-1'), null);
+    assert.deepEqual(r.out.positions.map(p => p.held), [true]);
   });
 
   test('at the door and back within 10 s: the same patient again, no exit', () => {
@@ -135,6 +136,104 @@ describe('leaving through the door (LiDAR linker)', () => {
     const r = run(l, 12500, 5000, (t) => [{ key: 'A#7', x: 0.6, y: 1.2, first_at: 13000, first_x: 0.6, first_y: 1.2, last_at: t }], band(0.8, 1.4));
     assert.equal(l.linkOf('TAG-1'), null);
     assert.deepEqual(r.returns, []);
+  });
+});
+
+describe('after leaving: the softer door return (final fixes, 29 Nov 2026)', () => {
+  test('back before the exit was declared, first seen 0.6 m from the door zone: the patient again', () => {
+    const l = createLidarLinker();
+    run(l, 0, 2000, standAt(AT_DOOR), band());
+    // Seen again at 8 s (after they were last seen, before the exit at about 12 s), 0.6 m from the zone
+    const back = (t) => (t < 8000 ? [] : [{ key: 'A#8', x: 0.6, y: 1.8, first_at: 8000, first_x: 0.6, first_y: 1.8, last_at: t }]);
+    const r = run(l, 2000, 15000, back, band(0.7, 1.9));
+    assert.equal(r.exits.length, 1);
+    assert.equal(l.linkOf('TAG-1'), 'A#8');
+    assert.equal(l.isUncertain('TAG-1'), true, 'linked by the door rule: a guess');
+  });
+});
+
+describe('the bed rule (final fixes, 29 Nov 2026)', () => {
+  // The wristband with the bed of its patient (WARD-005's bed: x 1.19 to 2.29, y 0 to 2)
+  const bandBed = (x, y) => (t) => [{ ...ble('TAG-1', x, y, t), bed: BED }];
+  const ON_BED = { x: 1.7, y: 1.0 };
+  const TABLE = { x: 0.3, y: 3.0 };   // 2.4 m from the person on the bed: no link by position
+  const person = (key, p, firstAt, first = p) => (t) => ({ key, ...p, first_at: firstAt, first_x: first.x, first_y: first.y, last_at: t });
+
+  test('claim: the wristband on a table, one person at the bed: linked after 10 s without a link', () => {
+    const l = createLidarLinker();
+    const patient = person('A#1', ON_BED, 0);
+    run(l, 0, 9000, (t) => [patient(t)], bandBed(TABLE.x, TABLE.y));
+    assert.equal(l.linkOf('TAG-1'), null, 'not before 10 s');
+    run(l, 9000, 2000, (t) => [patient(t)], bandBed(TABLE.x, TABLE.y));
+    assert.equal(l.linkOf('TAG-1'), 'A#1');
+    assert.equal(l.isUncertain('TAG-1'), false);
+  });
+
+  test('claim: not without a bed, and not with two people at the bed', () => {
+    const l = createLidarLinker();
+    run(l, 0, 15000, (t) => [person('A#1', ON_BED, 0)(t)], band(TABLE.x, TABLE.y));
+    assert.equal(l.linkOf('TAG-1'), null, 'the patient has no bed');
+    const m = createLidarLinker();
+    run(m, 0, 15000, (t) => [person('A#1', ON_BED, 0)(t), person('A#2', { x: 1.0, y: 0.8 }, 0)(t)], bandBed(TABLE.x, TABLE.y));
+    assert.equal(m.linkOf('TAG-1'), null, 'two people at the bed');
+  });
+
+  test('claim after an exit: the patient back at their bed is linked again', () => {
+    const l = createLidarLinker();
+    run(l, 0, 2000, standAt(AT_DOOR), bandBed(1.6, 2.4));
+    run(l, 2000, 10500, () => [], bandBed(1.6, 2.4));
+    assert.ok(l.leftAt('TAG-1') !== null);
+    // Came back unseen (first seen on the bed, not at the door)
+    const back = person('A#3', ON_BED, 13000);
+    run(l, 13000, 6000, (t) => [back(t)], bandBed(TABLE.x, TABLE.y));
+    assert.equal(l.linkOf('TAG-1'), null, 'not before 10 s without a link');
+    run(l, 19000, 6000, (t) => [back(t)], bandBed(TABLE.x, TABLE.y));
+    assert.equal(l.linkOf('TAG-1'), 'A#3');
+    assert.equal(l.leftAt('TAG-1'), null);
+  });
+
+  test('takeover: the patient left without the wristband, a nurse came in and was linked; the patient sits on the bed', () => {
+    const l = createLidarLinker();
+    run(l, 0, 2000, standAt(AT_DOOR), bandBed(1.6, 2.4));
+    run(l, 2000, 10500, () => [], bandBed(1.6, 2.4));
+    // The nurse comes in through the door and stays by the wristband: linked, a guess
+    const nurse = person('A#2', { x: 1.5, y: 2.6 }, 13000, AT_DOOR);
+    run(l, 13000, 3000, (t) => [nurse(t)], bandBed(1.6, 2.4));
+    assert.equal(l.linkOf('TAG-1'), 'A#2');
+    assert.equal(l.isUncertain('TAG-1'), true);
+    // The patient comes back and sits on their bed; the nurse stays by the door
+    const patient = person('A#4', ON_BED, 16000, AT_DOOR);
+    run(l, 16000, 9000, (t) => [nurse(t), patient(t)], bandBed(1.6, 2.4));
+    assert.equal(l.linkOf('TAG-1'), 'A#2', 'not before 10 s at the bed');
+    run(l, 25000, 2000, (t) => [nurse(t), patient(t)], bandBed(1.6, 2.4));
+    assert.equal(l.linkOf('TAG-1'), 'A#4', 'the patient at the bed takes the link over');
+    // The nurse leaves through the door: no exit, the patient stays linked
+    const r = run(l, 27000, 15000, (t) => [patient(t)], bandBed(1.6, 2.4));
+    assert.deepEqual(r.exits, []);
+    assert.equal(l.linkOf('TAG-1'), 'A#4');
+  });
+
+  test('final fixes 2: held away from a bed (the wristband on the table), the patient appears at their bed: linked', () => {
+    const l = createLidarLinker();
+    run(l, 0, 2000, standAt({ x: 0.3, y: 1.2 }), bandBed(TABLE.x, TABLE.y));
+    run(l, 2000, 5000, () => [], bandBed(TABLE.x, TABLE.y));
+    // A nurse at the bed all along is not them; a person who appears at the bed is
+    const nurse = person('A#2', { x: 1.0, y: 0.5 }, 0);
+    run(l, 7000, 5000, (t) => [nurse(t)], bandBed(TABLE.x, TABLE.y));
+    assert.equal(l.linkOf('TAG-1'), null);
+    const patient = person('A#3', ON_BED, 12000);
+    run(l, 12000, 3500, (t) => [nurse(t), patient(t)], bandBed(TABLE.x, TABLE.y));
+    assert.equal(l.linkOf('TAG-1'), 'A#3');
+  });
+
+  test('takeover: a link made by position (not a guess) is not taken by a visitor on the bed', () => {
+    const l = createLidarLinker();
+    const patient = person('A#1', { x: 0.5, y: 2.6 }, 0);
+    run(l, 0, 3000, (t) => [patient(t)], bandBed(0.5, 2.6));
+    assert.equal(l.linkOf('TAG-1'), 'A#1');
+    const visitor = person('A#5', ON_BED, 3000);
+    run(l, 3000, 20000, (t) => [patient(t), visitor(t)], bandBed(0.5, 2.6));
+    assert.equal(l.linkOf('TAG-1'), 'A#1');
   });
 });
 

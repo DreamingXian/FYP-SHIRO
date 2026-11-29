@@ -877,7 +877,19 @@
         const dist = Math.sqrt(dx * dx + dy * dy);
 
         if (dist > 0.001) {
-          if (pos.motion_state === 'STATIONARY' || pos.status === 'OFFLINE') {
+          if (pos.source === 'LIDAR' || pos.source === 'HEADSET') {
+            // Final fixes 2: seen by the LiDAR or a headset (about 0.1 m): follow at once, at up to
+            // 4 m/s (the walking limits below are for the noisy Bluetooth estimate; the wristband
+            // may lie still on a table while the LiDAR follows the patient walking)
+            const maxStep = 4.0 * dt;
+            if (dist <= maxStep) {
+              pos.x = pos.targetX;
+              pos.y = pos.targetY;
+            } else {
+              pos.x += (dx / dist) * maxStep;
+              pos.y += (dy / dist) * maxStep;
+            }
+          } else if (pos.motion_state === 'STATIONARY' || pos.status === 'OFFLINE') {
             // Settle to locked coordinate smoothly (max 0.45 m/s)
             const maxStep = 0.45 * dt;
             if (dist <= maxStep) {

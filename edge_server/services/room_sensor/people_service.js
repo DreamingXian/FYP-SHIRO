@@ -7,7 +7,7 @@
 //   - gives the IPS the position of each linked or held patient
 //     (ips_service.applyLidarPosition / endLidarPosition)
 //   - sends the people the LiDARs see to the dashboards (WebSocket
-//     ROOM_PEOPLE, at most 5 a second per ward), with the wristband each one
+//     ROOM_PEOPLE, at most 10 a second per ward: every turn of the LiDAR), with the wristband each one
 //     is linked to; the ones without show as grey dots on the Live Map
 //   - reports a patient who left through the door, or stands at the door for
 //     10 s (onGeofence; services/alerts/geofence_alerts.js raises the alert)
@@ -18,7 +18,8 @@ const logger = require('../../utils/logger');
 const { createWardPeople } = require('./ward_people');
 const { buildZones } = require('../ips/zones');
 
-const BROADCAST_INTERVAL_MS = 200;
+const BROADCAST_INTERVAL_MS = 100;   // final fixes 2: every turn (was 200 ms), so the grey dots move in real time
+const BEDS_REFRESH_MS = 15000;   // the patients' beds are read again this often
 
 const round2 = (v) => Math.round(v * 100) / 100;
 
@@ -28,6 +29,8 @@ const round2 = (v) => Math.round(v * 100) / 100;
  * @param {Function} deps.onFrame            (listener) => stop; listener({mac, deviceId, frame, at})
  * @param {Function} deps.getWardLayout      async (wardId) => { length_x, width_y, beds, door } or null
  * @param {Function} deps.getWardBluetooth   (wardId) => [{tagId, x, y, at}]
+ * @param {Function} [deps.getAssignedBeds]  async () => [{device_id, ward_id, bed_id}]: the bed of each bound
+ *                                           wristband's patient (the linker's bed rule), read every 15 s
  * @param {Function} deps.applyPosition      (tagId, {x, y, wardId, key, held, inBed}, now) => bool
  * @param {Function} deps.endPosition        (tagId, now) => void
  * @param {Function} [deps.broadcast]
@@ -36,7 +39,7 @@ const round2 = (v) => Math.round(v * 100) / 100;
  */
 function createPeopleService({
   setupOf, onFrame, getWardLayout, getWardBluetooth, applyPosition, endPosition,
-  broadcast = () => {}, onGeofence = () => {}, options = {}
+  broadcast = () => {}, onGeofence = () => {}, getAssignedBeds = async () => [], options = {}
 } = {}) {
   const wards = new Map();       // ward_id -> { people: ward_people, latest: {at, people}, lastBroadcast, lastCount }
   const deviceWard = new Map();  // device_id -> ward_id it was used in
@@ -44,6 +47,39 @@ function createPeopleService({
   const layouts = new Map();     // ward_id -> layout | null (not found) ; missing while loading
   const loading = new Set();
   let stopListening = null;
+  // The bed of each bound wristband's patient: device_id (upper case) -> { ward_id, bed_id }
+  let assignedBeds = new Map();
+  let bedsReadAt = -Infinity;
+  let bedsLoading = false;
+
+  function refreshAssignedBeds(now) {
+    if (bedsLoading || now - bedsReadAt < BEDS_REFRESH_MS) return;
+    bedsLoading = true;
+    bedsReadAt = now;
+    Promise.resolve()
+      .then(() => getAssignedBeds())
+      .then(rows => {
+        const next = new Map();
+        for (const r of rows || []) {
+          if (r && r.device_id && r.ward_id && r.bed_id !== null && r.bed_id !== undefined) {
+            next.set(String(r.device_id).toUpperCase(), { ward_id: r.ward_id, bed_id: r.bed_id });
+          }
+        }
+        assignedBeds = next;
+      })
+      .catch(err => logger.warn(`[ROOM PEOPLE] Beds of the patients not read: ${err.message}`))
+      .finally(() => { bedsLoading = false; });
+  }
+
+  /** The wristbands of a ward, each with the bed of its patient when that bed is in this ward. */
+  function withBeds(wardId, wristbands, beds) {
+    return wristbands.map(w => {
+      const a = assignedBeds.get(String(w.tagId).toUpperCase());
+      if (!a || a.ward_id !== wardId) return w;
+      const bed = (beds || []).find(b => String(b.bed_id) === String(a.bed_id));
+      return bed ? { ...w, bed } : w;
+    });
+  }
 
   function wardState(wardId) {
     let w = wards.get(wardId);
@@ -127,9 +163,11 @@ function createPeopleService({
     learnedAt.set(deviceId, setup.learned_at);
 
     const w = wardState(setup.ward_id);
+    refreshAssignedBeds(Date.now());
     const out = w.people.turn({
       deviceId, distancesMm: frame.distancesMm, model: setup.model, pose: setup.pose,
-      room: layout, beds: layout.beds, door: layout.door, t: at, wristbands: getWardBluetooth(setup.ward_id)
+      room: layout, beds: layout.beds, door: layout.door, t: at,
+      wristbands: withBeds(setup.ward_id, getWardBluetooth(setup.ward_id), layout.beds)
     });
     for (const p of out.positions) {
       applyPosition(p.tagId, { x: p.x, y: p.y, wardId: setup.ward_id, key: p.key, held: p.held, inBed: p.in_bed }, at);
@@ -193,6 +231,7 @@ function instance() {
       onFrame: (listener) => roomSensorService.onFrame(listener),
       getWardLayout: (wardId) => wardService.getWardConfig(wardId),
       getWardBluetooth: (wardId) => ipsService.getWardBluetoothPositions(wardId),
+      getAssignedBeds: () => require('../binding_service').getAssignedBedsOfWristbands(),
       applyPosition: (tagId, pos, now) => ipsService.applyLidarPosition(tagId, pos, now),
       endPosition: (tagId, now) => ipsService.endLidarPosition(tagId, now),
       broadcast: broadcastToClients,
