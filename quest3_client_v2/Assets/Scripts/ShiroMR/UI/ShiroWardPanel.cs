@@ -8,7 +8,7 @@
 // under its bottom edge moves it: pinch the bar (thumb and index finger on it,
 // or the ray's pinch from afar) and hold, and the panel is pinned in the room
 // and goes with the hand; let go and it stays there ("Follow me" brings it back
-// in front). It
+// in front; closing it does too: it always opens in front, following). It
 // steps aside while an alert card is shown. It replaces the hand slate of
 // version 1 for everyday use:
 //   Patients - the ward's patients with a wristband: name, bed, heart rate in
@@ -79,7 +79,6 @@ namespace ShiroMR.UI
         // Final fixes: the grab bar under the panel (mm as drawn) and moving the panel with it
         private const float GrabW = 150f, GrabHitH = 30f, GrabLineW = 96f, GrabLineH = 7f, GrabGap = 6f;
         private const float GrabReach = 0.025f;   // m around the bar where a real pinch takes it
-        private const float PinnedMaxAway = 4f;   // m: a pinned panel farther than this comes in front when opened
         private enum Drag { None, Ray, LeftHand, RightHand }
         private Drag _drag = Drag.None;
         private ShiroButton _grab;
@@ -178,10 +177,15 @@ namespace ShiroMR.UI
 
         public void Open()
         {
+            // Final fixes 2: opened again after a close it is always in front of the clinician,
+            // following ("Follow me"); a spot it was pinned to before is let go (it was easy to
+            // lose a panel pinned in another part of the room)
+            if (!_open)
+            {
+                if (_pinned) SetPinned(false);
+                _placed = false;
+            }
             _open = true;
-            // A pinned panel opens where it was pinned (unless that is far away now)
-            _placed = _pinned && _placed && _head != null && _canvas != null &&
-                      (_canvas.transform.position - _head.position).magnitude <= PinnedMaxAway;
             _refreshIn = 0f;
             UpdateVisible();
         }
