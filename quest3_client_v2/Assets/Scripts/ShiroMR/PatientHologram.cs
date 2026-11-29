@@ -171,6 +171,7 @@ namespace ShiroMR
         // Person linking (8D): the panel follows a person seen by the depth sensor
         private bool _linkingActive;
         private bool _depthLinked;
+        private bool _depthPlaced;          // the panel's place comes from the linking (linked, or left at the door)
         private Vector3 _depthLinkPos;
         private float _depthLinkHeight;
         private bool _sideLayout;           // the card is beside the person (restored when the link ends)
@@ -278,7 +279,7 @@ namespace ShiroMR
                 }
                 else
                 {
-                    if (_depthLinked && trackingState == PatientTrackingState.InTransit)
+                    if (_depthPlaced && trackingState == PatientTrackingState.InTransit)
                     {
                         _targetPosition = _depthLinkPos;
                     }
@@ -831,7 +832,7 @@ namespace ShiroMR
                     detectedPersonPosition = new Vector3(_lastStationaryWorldPos.x, FloorY(), _lastStationaryWorldPos.z);
                 }
 
-                if (_depthLinked) detectedPersonPosition = _depthLinkPos;
+                if (_depthPlaced) detectedPersonPosition = _depthLinkPos;
                 _targetPosition = detectedPersonPosition;
             }
 
@@ -879,7 +880,9 @@ namespace ShiroMR
             depthLinkState = state;
             depthLinkReason = reason ?? "";
             _depthLinked = state == ShiroMR.Linking.LinkState.Linked || state == ShiroMR.Linking.LinkState.LinkedManual;
-            if (_depthLinked)
+            // Final fixes 3: lost at the door: the panel stays at the door (not linked, not seen)
+            _depthPlaced = _depthLinked || state == ShiroMR.Linking.LinkState.LeftAtDoor;
+            if (_depthPlaced)
             {
                 _depthLinkPos = new Vector3(personFloorPos.x, FloorY(), personFloorPos.z);
                 if (trackingState == PatientTrackingState.InTransit && !_isPanelDragging)
@@ -1125,7 +1128,8 @@ namespace ShiroMR
                 // The person linking's own reason, e.g. "linked: person 1.62 m, 0.3 m from the wristband"
                 _statusBannerText.text = depthLinkReason;
                 _statusBannerText.color = _depthLinked ? ShiroTheme.GoodText
-                    : depthLinkState == ShiroMR.Linking.LinkState.Unclear ? ShiroTheme.WarnText : ShiroTheme.TextDim;
+                    : depthLinkState == ShiroMR.Linking.LinkState.Unclear || depthLinkState == ShiroMR.Linking.LinkState.LeftAtDoor
+                        ? ShiroTheme.WarnText : ShiroTheme.TextDim;
             }
             else
             {
@@ -1320,6 +1324,7 @@ namespace ShiroMR
             if (_linkingActive && depthLinkState == ShiroMR.Linking.LinkState.Linked) { colour = ShiroTheme.GoodText; return "Seen by this headset"; }
             if (_linkingActive && depthLinkState == ShiroMR.Linking.LinkState.LinkedManual) { colour = ShiroTheme.GoodText; return "Following chosen person"; }
             if (_linkingActive && depthLinkState == ShiroMR.Linking.LinkState.Unclear) { colour = ShiroTheme.WarnText; return "Unclear: choose the person"; }
+            if (_linkingActive && depthLinkState == ShiroMR.Linking.LinkState.LeftAtDoor) { colour = ShiroTheme.WarnText; return "Last seen at the door"; }
             if (PositionSource == "HEADSET") { colour = ShiroTheme.GoodText; return _lidarHeld ? "Headset: last seen here" : "Seen by another headset"; }
             if (PositionSource == "LIDAR") return _lidarHeld ? "LiDAR: where it last saw them" : "LiDAR, about ±0.1 m";
             return "Bluetooth, about ±1 m";

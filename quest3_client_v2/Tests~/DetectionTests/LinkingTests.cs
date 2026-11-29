@@ -14,6 +14,10 @@ internal static class LinkingTests
         run("linking: a wandering Bluetooth position (up to 1.2 m off) keeps the link for 60 s", WanderingBle);
         run("linking (final fixes 3): the Bluetooth position 4.5 m away for 60 s keeps the link; only losing the person ends it", FarBleKeeps);
         run("linking (final fixes 3): patient at the door, Bluetooth next to another person: the patient keeps the link until lost", DoorBleNearOther);
+        run("door zone (final fixes 3): the server's box (door + 0.1 m each side, 1 m deep), each wall", DoorZoneBox);
+        run("linking (final fixes 3): lost at the door: assumed out, not linked to a person at the wristband in the ward; linked when back in at the door", LostAtDoorLeft);
+        run("linking (final fixes 3): lost in the room (not at the door): decided again from the wristband as before", LostInRoomRelinks);
+        run("linking (final fixes 3): left at the door: choosing by hand and Automatic still work", LeftAtDoorChooseAndRelease);
         run("linking: a still object (never moved) is not linked", StillObjectNotLinked);
         run("linking: two similar people at the same distance: unclear, no guess", TwoSimilarUnclear);
         run("linking: the recorded height picks the right one of two people", HeightDecides);
@@ -156,6 +160,75 @@ internal static class LinkingTests
         // Lost: decided again (the helper is now at the wristband position)
         l.Update(L(other), true, 2.1f, 3f, WristMotion.Moving, 0f, 62.4f);
         Equal(2, l.LinkedTrackId, "after the patient is lost, decided again");
+    }
+
+    // A 5 m x 6 m ward, the door on the south wall from x 2.0 to 2.9 m (world = ward here)
+    private static PersonLinker DoorLinker() =>
+        new PersonLinker { InDoorZone = (x, z, m) => DoorZone.Contains(5f, 6f, "SOUTH", 2f, 0.9f, x, z, m) };
+
+    private static void DoorZoneBox()
+    {
+        True(DoorZone.Contains(5f, 6f, "SOUTH", 2f, 0.9f, 2.45f, 0.5f), "in front of the door");
+        True(DoorZone.Contains(5f, 6f, "SOUTH", 2f, 0.9f, 1.95f, 0.95f), "door corner (0.1 m wider)");
+        True(DoorZone.Contains(5f, 6f, "SOUTH", 2f, 0.9f, 2.45f, -0.5f), "in the doorway / just outside");
+        True(!DoorZone.Contains(5f, 6f, "SOUTH", 2f, 0.9f, 2.45f, 1.2f), "1.2 m into the room");
+        True(!DoorZone.Contains(5f, 6f, "SOUTH", 2f, 0.9f, 1.5f, 0.5f), "beside the door");
+        True(DoorZone.Contains(5f, 6f, "SOUTH", 2f, 0.9f, 2.45f, 1.2f, 0.5f), "1.2 m in, with a 0.5 m margin");
+        True(DoorZone.Contains(5f, 6f, "NORTH", 1f, 0.9f, 1.4f, 5.5f), "north door");
+        True(DoorZone.Contains(5f, 6f, "EAST", 3f, 0.9f, 4.5f, 3.4f), "east door");
+        True(DoorZone.Contains(5f, 6f, "WEST", 3f, 0.9f, 0.5f, 3.4f), "west door");
+        True(DoorZone.Contains(5f, 6f, "", 2f, 0.9f, 2.45f, 0.5f), "no wall given: south, as the room setup");
+    }
+
+    private static void LostAtDoorLeft()
+    {
+        var l = DoorLinker();
+        var patient = Person(1, 2.4f, 0.6f);
+        var helper = Person(2, 2.5f, 3f);
+        l.Update(L(patient, helper), true, 2.4f, 0.8f, WristMotion.Unknown, 0f, 0f);
+        Equal(1, l.LinkedTrackId, "the patient linked at the door");
+        // The patient goes out and is lost; the Bluetooth position lands next to the helper
+        for (float t = 0.2f; t < 60f; t += 0.2f)
+        {
+            l.Update(L(helper), true, 2.5f, 3.1f, WristMotion.Unknown, 0f, t);
+            Equal(LinkState.LeftAtDoor, l.State, $"assumed out of the ward at {t:0.0} s");
+            Equal(-1, l.LinkedTrackId, "nobody linked");
+            Near(2.4f, l.X, 0.001f, "panel at the door (x)");
+            Near(0.6f, l.Z, 0.001f, "panel at the door (z)");
+        }
+        True(l.Reason.Contains("door"), $"reason says so ({l.Reason})");
+        // Back in at the door: linked again
+        var back = Person(3, 2.5f, 0.9f);
+        l.Update(L(helper, back), true, 2.5f, 3.1f, WristMotion.Unknown, 0f, 60.2f);
+        Equal(3, l.LinkedTrackId, "the person coming back in at the door");
+        Equal(LinkState.Linked, l.State, "linked");
+    }
+
+    private static void LostInRoomRelinks()
+    {
+        var l = DoorLinker();
+        var patient = Person(1, 3.5f, 3f);
+        var other = Person(2, 1.0f, 4f);
+        l.Update(L(patient), true, 3.5f, 3.2f, WristMotion.Unknown, 0f, 0f);
+        Equal(1, l.LinkedTrackId, "linked in the room");
+        l.Update(L(other), true, 1.1f, 4f, WristMotion.Unknown, 0f, 0.2f);
+        Equal(2, l.LinkedTrackId, "lost in the room (not at the door): decided again from the wristband");
+    }
+
+    private static void LeftAtDoorChooseAndRelease()
+    {
+        var l = DoorLinker();
+        var patient = Person(1, 2.4f, 0.6f);
+        var helper = Person(2, 2.5f, 3f);
+        l.Update(L(patient), true, 2.4f, 0.8f, WristMotion.Unknown, 0f, 0f);
+        l.Update(L(helper), true, 2.5f, 3.1f, WristMotion.Unknown, 0f, 0.2f);
+        Equal(LinkState.LeftAtDoor, l.State, "left at the door");
+        l.ChooseManually(2);
+        l.Update(L(helper), true, 2.5f, 3.1f, WristMotion.Unknown, 0f, 0.4f);
+        Equal(LinkState.LinkedManual, l.State, "chosen by hand wins");
+        l.Release();
+        l.Update(L(helper), true, 2.5f, 3.1f, WristMotion.Unknown, 0f, 0.6f);
+        Equal(LinkState.Linked, l.State, "Automatic (or the bed rule): the door rule is over");
     }
 
     private static void StillObjectNotLinked()

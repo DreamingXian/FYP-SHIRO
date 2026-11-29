@@ -13,6 +13,9 @@
 //   BleOnly       no suitable person: the panel uses the Bluetooth position
 //   Unclear       two or more people fit about equally: no guess, the clinician
 //                 can choose
+//   LeftAtDoor    the linked person was lost in the door zone: assumed out of the
+//                 ward; the panel stays at the door, and only a person coming back
+//                 in at the door (or one chosen by hand) is linked
 //
 // Only a person within 0.5 m of the Bluetooth position (a circle 1 m across)
 // can start a link: in a small ward, a wider circle would link the first person
@@ -45,7 +48,7 @@ namespace ShiroMR.Linking
 {
     public enum WristMotion { Unknown, Still, Moving }
 
-    public enum LinkState { BleOnly, Linked, LinkedManual, Unclear }
+    public enum LinkState { BleOnly, Linked, LinkedManual, Unclear, LeftAtDoor }
 
     public sealed class LinkerSettings
     {
@@ -61,6 +64,7 @@ namespace ShiroMR.Linking
         public float ShorterFloor = 0.5f;      // factor never below this for a shorter person (sitting, bending)
         public float MovingSpeed = 0.15f;      // m/s: a person faster than this is moving
         public float MotionMismatch = 0.5f;    // factor when wristband and person disagree
+        public float DoorReturnMargin = 0.5f;  // m around the door zone: a person there may be the patient coming back
     }
 
     public sealed class LinkCandidate
@@ -91,6 +95,13 @@ namespace ShiroMR.Linking
         public IReadOnlyList<LinkCandidate> Candidates => _candidates;
 
         private readonly List<LinkCandidate> _candidates = new List<LinkCandidate>();
+        private float _lastSeenX, _lastSeenZ;
+
+        /// <summary>
+        /// Final fixes 3: is this world point (x, z) in the ward's door zone, grown by the
+        /// margin (m)? Null when the door is not known (no "left at the door" rule).
+        /// </summary>
+        public Func<float, float, float, bool> InDoorZone;
 
         public PersonLinker(LinkerSettings settings = null)
         {
@@ -120,27 +131,8 @@ namespace ShiroMR.Linking
             var s = Settings;
             _candidates.Clear();
             Track linked = null;
-            foreach (var t in tracks)
-            {
-                if (t.Id == LinkedTrackId) linked = t;
-                if (t.Kind != TrackKind.PersonCandidate) continue;
-                // Final fixes 2: a person not seen just now cannot start a link (it is not shown)
-                if (!t.Fresh && t.Id != LinkedTrackId) continue;
-                float d = hasBle ? Dist(t.LiveX, t.LiveZ, bleX, bleZ) : 0f;
-                if (hasBle && d > s.LinkDistance && t.Id != LinkedTrackId) continue;
-                var c = new LinkCandidate
-                {
-                    TrackId = t.Id,
-                    Distance = d,
-                    Height = t.Height,
-                    HeightFactor = HeightFactor(t, patientHeightM),
-                    MotionFactor = MotionFactor(t, motion),
-                };
-                float distFactor = hasBle ? (float)Math.Exp(-d * d / (2 * s.BleSigma * s.BleSigma)) : 1f;
-                c.Score = distFactor * c.HeightFactor * c.MotionFactor * (t.Id == LinkedTrackId ? s.CurrentBonus : 1f);
-                _candidates.Add(c);
-            }
-            _candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
+            foreach (var t in tracks) if (t.Id == LinkedTrackId) linked = t;
+            if (linked != null) { _lastSeenX = linked.LiveX; _lastSeenZ = linked.LiveZ; }
 
             // The linked person is gone (lost by the detector): the link ends
             string lostNote = null;
@@ -150,7 +142,40 @@ namespace ShiroMR.Linking
                 LinkedTrackId = -1;
                 State = LinkState.BleOnly;
                 lostNote = $"{was} is out of view: Bluetooth position";
+                // Final fixes 3: lost at the door: they went out. Not linked again to whoever is
+                // near the Bluetooth position in the ward (it is metres off there); the panel
+                // stays at the door until they come back in through it, or are chosen by hand
+                if (InDoorZone != null && InDoorZone(_lastSeenX, _lastSeenZ, 0f))
+                    State = LinkState.LeftAtDoor;
             }
+            bool doorRule = State == LinkState.LeftAtDoor;
+
+            foreach (var t in tracks)
+            {
+                if (t.Kind != TrackKind.PersonCandidate) continue;
+                // Final fixes 2: a person not seen just now cannot start a link (it is not shown)
+                if (!t.Fresh && t.Id != LinkedTrackId) continue;
+                float d = hasBle ? Dist(t.LiveX, t.LiveZ, bleX, bleZ) : 0f;
+                if (doorRule)
+                {
+                    // Gone out at the door: only a person coming back in at the door (the
+                    // Bluetooth position is no help there)
+                    if (!InDoorZone(t.LiveX, t.LiveZ, s.DoorReturnMargin)) continue;
+                }
+                else if (hasBle && d > s.LinkDistance && t.Id != LinkedTrackId) continue;
+                var c = new LinkCandidate
+                {
+                    TrackId = t.Id,
+                    Distance = d,
+                    Height = t.Height,
+                    HeightFactor = HeightFactor(t, patientHeightM),
+                    MotionFactor = MotionFactor(t, motion),
+                };
+                float distFactor = hasBle && !doorRule ? (float)Math.Exp(-d * d / (2 * s.BleSigma * s.BleSigma)) : 1f;
+                c.Score = distFactor * c.HeightFactor * c.MotionFactor * (t.Id == LinkedTrackId ? s.CurrentBonus : 1f);
+                _candidates.Add(c);
+            }
+            _candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
 
             // Final fixes 2: the linked person not seen for a moment (walked fast, hidden): the link
             // stays, so it goes on at once when the detector finds them again, but the panel does
@@ -205,6 +230,15 @@ namespace ShiroMR.Linking
                 return;
             }
 
+            if (doorRule)
+            {
+                // Assumed out of the ward: the panel stays where they were seen last, at the door
+                LinkedHeight = 0f;
+                SetPosition(_lastSeenX, _lastSeenZ);
+                Reason = "last seen at the door: assumed out of the ward (🎯 Re-Attach if not)";
+                return;
+            }
+
             if (best != null && second != null && best.Score >= s.MinScore)
             {
                 State = LinkState.Unclear;
@@ -231,6 +265,7 @@ namespace ShiroMR.Linking
             foreach (var t in tracks)
             {
                 if (t.Id != trackId) continue;
+                _lastSeenX = t.LiveX; _lastSeenZ = t.LiveZ;
                 SetPosition(t.LiveX, t.LiveZ);
                 LinkedHeight = t.Height;
                 Reason = LinkedReason(t, _candidates.Find(c => c.TrackId == trackId));
@@ -278,6 +313,45 @@ namespace ShiroMR.Linking
         {
             float dx = ax - bx, dz = az - bz;
             return (float)Math.Sqrt(dx * dx + dz * dz);
+        }
+    }
+
+    /// <summary>
+    /// Final fixes 3: the ward's door zone, as the edge server draws it (services/ips/zones.js):
+    /// the door's width plus 0.1 m each side, 1 m deep into the room. Ward coordinates: x
+    /// from the west wall (0..lengthX), y from the south wall (0..widthY); door.x is the
+    /// door's start along its wall.
+    /// </summary>
+    public static class DoorZone
+    {
+        public const float Depth = 1.0f;
+        public const float SideMargin = 0.1f;
+
+        public static bool Contains(float lengthX, float widthY, string wall, float doorStart, float doorWidth,
+                                    float x, float y, float margin = 0f)
+        {
+            float span = (doorWidth > 0f ? doorWidth : 0.9f) + 2 * SideMargin;
+            float start = doorStart - SideMargin;
+            string side = string.IsNullOrEmpty(wall) ? "SOUTH" : wall.ToUpperInvariant();   // as the room setup
+            float x0, y0, w, l;
+            switch (side)
+            {
+                case "NORTH": x0 = start; y0 = widthY - Depth; w = span; l = Depth; break;
+                case "EAST": x0 = lengthX - Depth; y0 = start; w = Depth; l = span; break;
+                case "WEST": x0 = 0f; y0 = start; w = Depth; l = span; break;
+                case "SOUTH": x0 = start; y0 = 0f; w = span; l = Depth; break;
+                default: return false;
+            }
+            // Outside the wall counts too (a person in the doorway, or just through it)
+            float outside = 1.0f;
+            switch (side)
+            {
+                case "NORTH": l += outside; break;
+                case "EAST": w += outside; break;
+                case "WEST": x0 -= outside; w += outside; break;
+                case "SOUTH": y0 -= outside; l += outside; break;
+            }
+            return x >= x0 - margin && x <= x0 + w + margin && y >= y0 - margin && y <= y0 + l + margin;
         }
     }
 

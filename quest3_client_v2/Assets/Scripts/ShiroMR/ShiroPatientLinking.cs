@@ -282,7 +282,7 @@ namespace ShiroMR
 
                 if (!_linkers.TryGetValue(tag, out var linker))
                 {
-                    linker = new PersonLinker();
+                    linker = new PersonLinker { InDoorZone = InWardDoorZone };
                     _linkers[tag] = linker;
                 }
 
@@ -299,6 +299,20 @@ namespace ShiroMR
             var stale = new List<string>();
             foreach (var tag in _linkers.Keys) if (!seen.Contains(tag)) stale.Add(tag);
             foreach (var tag in stale) { _linkers.Remove(tag); EndReport(tag); }
+        }
+
+        /// <summary>
+        /// Final fixes 3: is this world point (x, z) in the ward's door zone (grown by margin)?
+        /// False while the room is not aligned or the plan has no door.
+        /// </summary>
+        private static bool InWardDoorZone(float worldX, float worldZ, float margin)
+        {
+            var spatial = WardSpatialManager.Instance;
+            if (spatial == null || spatial.wardOrigin == null || !spatial.IsAligned) return false;
+            WardConfig cfg = spatial.GetCachedWardConfig();
+            if (cfg == null || cfg.door == null) return false;
+            Vector3 p = spatial.wardOrigin.InverseTransformPoint(new Vector3(worldX, spatial.wardOrigin.position.y, worldZ));
+            return DoorZone.Contains(cfg.width, cfg.length, cfg.door.wall, cfg.door.x, cfg.door.width, p.x, p.z, margin);
         }
 
         /// <summary>
