@@ -499,6 +499,138 @@ namespace ShiroMR
             return wardOrigin.TransformPoint(localBedCenter + bedsideOffset);
         }
 
+        // ----- The tag beside a bed, left or right (final fixes 2) -----
+        // A tag beside the bed faces the foot of the bed, so it reaches across the floor
+        // beside the bed (it keeps its size to the eye: about 0.5 m wide seen from 2 m).
+        // With less than FreeSideM of floor between the bed and the room's wall (or a tall
+        // obstacle) on that side, it goes flat on that wall instead, facing the bed, so it
+        // is never inside the wall. Left and right are as seen from the foot of the bed,
+        // looking at its head (as the tag at the head of the bed is read).
+        private const float SideGapM = 0.35f;      // m from the bed's edge to a free-standing tag
+        private const float FreeSideM = 0.90f;     // m of free floor needed for a free-standing tag
+        private const float OnWallM = 0.03f;       // m in front of the wall
+        private const float SideHeightM = 1.05f;   // m above the floor
+        private const float LowObstacleM = 0.95f;  // m: lower furniture stays under the tag
+
+        /// <summary>Where the tag goes beside a bed.</summary>
+        public struct BedSidePlace
+        {
+            public Vector3 position;    // world
+            public Quaternion rotation; // world: the tag's front faces away from its forward
+            public bool onWall;         // flat on the wall (or a tall obstacle) beside the bed
+            public float freeM;         // free floor on that side, m
+        }
+
+        /// <summary>The bed's centre on the floor and its right direction, in ward space (x, 0, y).</summary>
+        private static void BedFrame(WardBed bed, out Vector3 centre, out Vector3 right, out float halfWidth)
+        {
+            float bw = bed.width > 0 ? bed.width : 0.90f;
+            float bl = bed.length > 0 ? bed.length : 2.00f;
+            int rot = bed.rotation_deg;
+            bool isRotatedHorizontal = (rot == 90 || rot == 270);
+            float spanX = isRotatedHorizontal ? bl : bw;
+            float spanY = isRotatedHorizontal ? bw : bl;
+            centre = new Vector3(bed.x + spanX / 2.0f, 0f, bed.y + spanY / 2.0f);
+            right = Quaternion.Euler(0, rot, 0) * Vector3.right;
+            halfWidth = bw / 2.0f;
+        }
+
+        /// <summary>
+        /// Free floor (m) beside the bed on its right or left side: from the bed's edge, at the
+        /// middle of its length, to the room's wall or the first obstacle taller than the tag's
+        /// bottom. Without a ward plan, 10 m (nothing known in the way).
+        /// </summary>
+        public float GetBedSideFreeSpace(WardBed bed, bool right)
+        {
+            const float Unknown = 10f;
+            var cfg = GetCachedWardConfig();
+            if (bed == null || cfg == null) return Unknown;
+            BedFrame(bed, out Vector3 centre, out Vector3 r, out float half);
+            Vector2 dir = right ? new Vector2(r.x, r.z) : new Vector2(-r.x, -r.z);
+            Vector2 start = new Vector2(centre.x, centre.z) + dir * half;
+
+            // The room's walls: a rectangle 0..width (x) by 0..length (y)
+            float free = Unknown;
+            free = Mathf.Min(free, ToWall(start.x, dir.x, cfg.width));
+            free = Mathf.Min(free, ToWall(start.y, dir.y, cfg.length));
+
+            // Tall obstacles (wardrobes, cabinets); a table or a chair stays under the tag
+            if (cfg.obstacles != null)
+            {
+                foreach (var o in cfg.obstacles)
+                {
+                    if (o == null) continue;
+                    float h = o.height > 0 ? o.height : 2.0f;
+                    if (h < LowObstacleM) continue;
+                    float hit = RayToBox(start, dir, o.x, o.y, o.x + o.width, o.y + o.length);
+                    if (hit >= 0f) free = Mathf.Min(free, hit);
+                }
+            }
+            return Mathf.Max(0f, free);
+        }
+
+        /// <summary>Distance along one axis from p to the wall at 0 or at size (inside the room).</summary>
+        private static float ToWall(float p, float d, float size)
+        {
+            if (d > 0.001f) return Mathf.Max(0f, (size - p) / d);
+            if (d < -0.001f) return Mathf.Max(0f, (0f - p) / d);
+            return float.PositiveInfinity;
+        }
+
+        /// <summary>Distance along the ray to an axis-aligned box, 0 inside it, -1 when missed.</summary>
+        private static float RayToBox(Vector2 o, Vector2 d, float minX, float minY, float maxX, float maxY)
+        {
+            float tMin = 0f, tMax = float.PositiveInfinity;
+            if (!Slab(o.x, d.x, minX, maxX, ref tMin, ref tMax)) return -1f;
+            if (!Slab(o.y, d.y, minY, maxY, ref tMin, ref tMax)) return -1f;
+            return tMin;
+        }
+
+        private static bool Slab(float o, float d, float min, float max, ref float tMin, ref float tMax)
+        {
+            if (Mathf.Abs(d) < 0.001f) return o >= min && o <= max;
+            float t1 = (min - o) / d, t2 = (max - o) / d;
+            if (t1 > t2) { float t = t1; t1 = t2; t2 = t; }
+            tMin = Mathf.Max(tMin, t1);
+            tMax = Mathf.Min(tMax, t2);
+            return tMin <= tMax;
+        }
+
+        /// <summary>
+        /// The tag's place beside the bed on its right or left side: free-standing 0.35 m from
+        /// the bed's edge, facing the foot of the bed, when there is room; otherwise flat on the
+        /// wall (or tall obstacle) on that side, facing the bed.
+        /// </summary>
+        public BedSidePlace GetBedSidePlace(WardBed bed, bool right)
+        {
+            var place = new BedSidePlace { position = Vector3.zero, rotation = Quaternion.identity };
+            if (bed == null || wardOrigin == null) return place;
+            BedFrame(bed, out Vector3 centre, out Vector3 r, out float half);
+            Vector3 side = right ? r : -r;
+            float free = GetBedSideFreeSpace(bed, right);
+            place.freeM = free;
+            place.onWall = free < FreeSideM;
+            float outM = place.onWall ? Mathf.Max(0f, free - OnWallM) : SideGapM;
+            Vector3 local = centre + side * (half + outM) + Vector3.up * SideHeightM;
+            place.position = wardOrigin.TransformPoint(local);
+            place.rotation = place.onWall
+                ? wardOrigin.rotation * Quaternion.LookRotation(side, Vector3.up)   // read from the bed
+                : GetBedHeadboardRotation(bed);                                      // read from the foot
+            return place;
+        }
+
+        /// <summary>
+        /// The side chosen when the tag is first put beside the bed: one with room for a
+        /// free-standing tag (the right when both have), else the one with more room.
+        /// </summary>
+        public bool PreferredBedSideRight(WardBed bed)
+        {
+            float r = GetBedSideFreeSpace(bed, true), l = GetBedSideFreeSpace(bed, false);
+            if (r >= FreeSideM) return true;
+            if (l >= FreeSideM) return false;
+            return r >= l;
+        }
+
         /// <summary>
         /// Calculates Euclidean distance from a 2D Ward coordinate (wardX, wardY) to a bed's center.
         /// </summary>
