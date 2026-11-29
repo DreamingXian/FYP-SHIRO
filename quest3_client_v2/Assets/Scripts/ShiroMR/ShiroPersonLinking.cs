@@ -16,9 +16,11 @@
 //
 // Only a person within 0.5 m of the Bluetooth position (a circle 1 m across)
 // can start a link: in a small ward, a wider circle would link the first person
-// seen to any wristband. Once linked, the link holds while the Bluetooth
-// position stays within 1.5 m of the person (it wanders while the patient is
-// still), and ends when it stays farther away for 5 s.
+// seen to any wristband. Once linked, the link holds for as long as the person
+// is tracked, however far the Bluetooth position wanders (it can be metres off,
+// e.g. near the door) and whoever else comes near it; only when the person is
+// lost from view is the link decided again. A wrong link is corrected by
+// choosing the person by hand.
 // Every candidate gets a score from four factors:
 //   - distance to the Bluetooth position (wide: Bluetooth is inaccurate),
 //   - height compared with the patient's height (neutral when not recorded,
@@ -28,9 +30,8 @@
 //   - movement compared with the wristband's motion sensor (neutral when
 //     unknown),
 //   - a bonus for the person linked a moment ago (hysteresis).
-// A link starts only when the best candidate is clearly ahead of the second;
-// another person takes over only when clearly better for 2 s; a link ends when
-// the person is lost, or the Bluetooth position stays far away for 5 s.
+// A link starts only when the best candidate is clearly ahead of the second,
+// and ends only when the person is lost by the detector.
 // The bed rule (patient in their own bed) is applied before this, by the panel.
 //
 // PersonPicker (below) finds the person the clinician aims at, for choosing
@@ -50,12 +51,11 @@ namespace ShiroMR.Linking
     {
         public float BleSigma = 1.5f;          // m, spread of the Bluetooth position error
         public float LinkDistance = 0.5f;      // m from the Bluetooth position to start a link (1 m circle)
-        public float BreakDistance = 1.5f;     // m: a linked person this far away ...
-        public float BreakAfter = 5.0f;        // s ... for this long ends the link
+        public float UnseenBleDistance = 1.5f; // m: a linked person out of view for a moment takes the
+                                               // Bluetooth position only when it is this near where last seen
         public float MinScore = 0.15f;         // a weaker best candidate is not linked
         public float ClearlyAhead = 1.5f;      // best / second needed to decide
-        public float SwitchAfter = 2.0f;       // s another person must be clearly better
-        public float CurrentBonus = 1.5f;      // hysteresis for the linked person
+        public float CurrentBonus = 1.5f;      // score bonus for the linked person (shown in the candidates)
         public float HeightTolerance = 0.08f;  // m: within this the height matches fully
         public float HeightSigma = 0.10f;      // m: fall-off beyond the tolerance
         public float ShorterFloor = 0.5f;      // factor never below this for a shorter person (sitting, bending)
@@ -91,9 +91,6 @@ namespace ShiroMR.Linking
         public IReadOnlyList<LinkCandidate> Candidates => _candidates;
 
         private readonly List<LinkCandidate> _candidates = new List<LinkCandidate>();
-        private int _challengerId = -1;
-        private float _challengerSince;
-        private float _farSince = -1f;
 
         public PersonLinker(LinkerSettings settings = null)
         {
@@ -105,8 +102,6 @@ namespace ShiroMR.Linking
         {
             LinkedTrackId = trackId;
             State = LinkState.LinkedManual;
-            _challengerId = -1;
-            _farSince = -1f;
         }
 
         /// <summary>Back to automatic linking.</summary>
@@ -114,8 +109,6 @@ namespace ShiroMR.Linking
         {
             LinkedTrackId = -1;
             State = LinkState.BleOnly;
-            _challengerId = -1;
-            _farSince = -1f;
         }
 
         /// <param name="tracks">The person detector's tracks (all kinds; only candidates are used).</param>
@@ -161,12 +154,22 @@ namespace ShiroMR.Linking
 
             // Final fixes 2: the linked person not seen for a moment (walked fast, hidden): the link
             // stays, so it goes on at once when the detector finds them again, but the panel does
-            // not wait at the spot where they were last seen: it takes the wristband's position
+            // not wait at the spot where they were last seen: it takes the wristband's position,
+            // when that is near where they were seen (Bluetooth can be metres off, e.g. at the
+            // door); otherwise it stays where they were seen last
             if (linked != null && !linked.Fresh && (State == LinkState.Linked || State == LinkState.LinkedManual))
             {
-                if (hasBle) SetPosition(bleX, bleZ);
+                if (hasBle && Dist(linked.LiveX, linked.LiveZ, bleX, bleZ) <= s.UnseenBleDistance)
+                {
+                    SetPosition(bleX, bleZ);
+                    Reason = "out of view for a moment: wristband position";
+                }
+                else
+                {
+                    SetPosition(linked.LiveX, linked.LiveZ);
+                    Reason = "out of view for a moment: where last seen";
+                }
                 LinkedHeight = linked.Height;
-                Reason = "out of view for a moment: wristband position";
                 return;
             }
 
@@ -179,51 +182,16 @@ namespace ShiroMR.Linking
                 return;
             }
 
-            // An automatic link ends when the Bluetooth position stays far away
-            if (State == LinkState.Linked && linked != null && hasBle)
-            {
-                float d = Dist(linked.LiveX, linked.LiveZ, bleX, bleZ);
-                if (d > s.BreakDistance)
-                {
-                    if (_farSince < 0f) _farSince = now;
-                    if (now - _farSince >= s.BreakAfter)
-                    {
-                        // It was a candidate only because it was linked: not one any more
-                        int was = LinkedTrackId;
-                        _candidates.RemoveAll(c => c.TrackId == was);
-                        LinkedTrackId = -1;
-                        State = LinkState.BleOnly;
-                        _farSince = -1f;
-                        linked = null;
-                    }
-                }
-                else
-                {
-                    _farSince = -1f;
-                }
-            }
-
             LinkCandidate best = _candidates.Count > 0 ? _candidates[0] : null;
             LinkCandidate second = _candidates.Count > 1 ? _candidates[1] : null;
 
+            // Final fixes 3: an automatic link is kept while the person is tracked, however far
+            // the Bluetooth position wanders (near the door it can be metres off) and whoever
+            // else comes near it. It is decided again only when the person is lost from view.
+            // A wrong link is corrected by choosing the person by hand.
             if (State == LinkState.Linked && linked != null)
             {
-                // Another person takes over only when clearly better for SwitchAfter seconds
                 LinkCandidate current = _candidates.Find(c => c.TrackId == LinkedTrackId);
-                float currentScore = current != null ? current.Score : 0f;
-                if (best != null && best.TrackId != LinkedTrackId && best.Score > s.ClearlyAhead * currentScore)
-                {
-                    if (_challengerId != best.TrackId) { _challengerId = best.TrackId; _challengerSince = now; }
-                    if (now - _challengerSince >= s.SwitchAfter)
-                    {
-                        LinkTo(best.TrackId, tracks);
-                        return;
-                    }
-                }
-                else
-                {
-                    _challengerId = -1;
-                }
                 SetPosition(linked.LiveX, linked.LiveZ);
                 LinkedHeight = linked.Height;
                 Reason = LinkedReason(linked, current);
@@ -260,8 +228,6 @@ namespace ShiroMR.Linking
         {
             LinkedTrackId = trackId;
             State = LinkState.Linked;
-            _challengerId = -1;
-            _farSince = -1f;
             foreach (var t in tracks)
             {
                 if (t.Id != trackId) continue;

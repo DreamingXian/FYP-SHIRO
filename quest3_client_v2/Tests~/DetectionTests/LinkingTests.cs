@@ -12,12 +12,13 @@ internal static class LinkingTests
         run("linking: one person near the wristband is linked; the panel uses the person's position", OnePerson);
         run("linking: only a person within 0.5 m of the wristband is linked (not 0.6 m, not 1.5 m)", HalfMetreCircle);
         run("linking: a wandering Bluetooth position (up to 1.2 m off) keeps the link for 60 s", WanderingBle);
-        run("linking: the Bluetooth position 1.4 m away keeps the link; farther than 1.5 m for 5 s ends it", FarBleBreaks);
+        run("linking (final fixes 3): the Bluetooth position 4.5 m away for 60 s keeps the link; only losing the person ends it", FarBleKeeps);
+        run("linking (final fixes 3): patient at the door, Bluetooth next to another person: the patient keeps the link until lost", DoorBleNearOther);
         run("linking: a still object (never moved) is not linked", StillObjectNotLinked);
         run("linking: two similar people at the same distance: unclear, no guess", TwoSimilarUnclear);
         run("linking: the recorded height picks the right one of two people", HeightDecides);
         run("linking: the wristband's motion picks the moving one of two people", MotionDecides);
-        run("linking: a slightly better person does not take over; a clearly better one after 2 s", Hysteresis);
+        run("linking (final fixes 3): a better-fitting person does not take over while the linked one is in view", Hysteresis);
         run("linking: a person chosen by hand is kept even far from the wristband, until lost", ManualChoice);
         run("linking: the linked person lost: back to the Bluetooth position", LinkedLost);
         run("linking (final fixes 2): the linked person unseen for a moment: the link stays, the panel takes the wristband position, then the person's again", LinkedUnseenForAMoment);
@@ -114,21 +115,47 @@ internal static class LinkingTests
         }
     }
 
-    private static void FarBleBreaks()
+    private static void FarBleKeeps()
     {
         var l = new PersonLinker();
         var p = Person(1, 0f, 3f);
         l.Update(L(p), true, 0.3f, 3f, WristMotion.Unknown, 0f, 0f);
         Equal(LinkState.Linked, l.State, "linked first");
         float t = 0.2f;
-        for (; t < 20f; t += 0.2f) l.Update(L(p), true, 1.4f, 3f, WristMotion.Unknown, 0f, t);
-        Equal(LinkState.Linked, l.State, "1.4 m away for 20 s: still linked");
-        float start = t;
-        for (; t < start + 4.5f; t += 0.2f) l.Update(L(p), true, 2f, 3f, WristMotion.Unknown, 0f, t);
-        Equal(LinkState.Linked, l.State, "2 m away for 4.5 s: still linked");
-        for (; t < start + 6f; t += 0.2f) l.Update(L(p), true, 2f, 3f, WristMotion.Unknown, 0f, t);
-        Equal(LinkState.BleOnly, l.State, "link ended");
-        Near(2f, l.X, 0.001f, "panel at the Bluetooth position");
+        for (; t < 60f; t += 0.2f)
+        {
+            l.Update(L(p), true, 4f, 1f, WristMotion.Unknown, 0f, t);
+            Equal(LinkState.Linked, l.State, $"Bluetooth 4.5 m away at {t:0.0} s: still linked");
+            Near(0f, l.X, 0.001f, "panel at the person");
+        }
+        l.Update(L(), true, 4f, 1f, WristMotion.Unknown, 0f, t);
+        Equal(LinkState.BleOnly, l.State, "person lost: link ended");
+        Near(4f, l.X, 0.001f, "panel at the Bluetooth position");
+    }
+
+    private static void DoorBleNearOther()
+    {
+        // The patient at the door (seen), the clinician's helper in the ward; the Bluetooth
+        // position jumps next to the helper for a minute: the panel stays on the patient
+        var l = new PersonLinker();
+        var patient = Person(1, 0f, 0.5f);
+        var other = Person(2, 2f, 3f, speed: 0.4f);
+        l.Update(L(patient), true, 0.2f, 0.6f, WristMotion.Unknown, 0f, 0f);
+        Equal(1, l.LinkedTrackId, "the patient linked");
+        for (float t = 0.2f; t < 60f; t += 0.2f)
+        {
+            l.Update(L(patient, other), true, 2.1f, 3f, WristMotion.Moving, 0f, t);
+            Equal(1, l.LinkedTrackId, $"still the patient at {t:0.0} s");
+            Near(0f, l.X, 0.001f, "panel at the patient");
+        }
+        // Out of view for a moment with the Bluetooth position far: the panel stays where last seen
+        patient.Fresh = false;
+        l.Update(L(patient, other), true, 2.1f, 3f, WristMotion.Moving, 0f, 60.2f);
+        Equal(1, l.LinkedTrackId, "still the patient while unseen");
+        Near(0f, l.X, 0.001f, "panel where the patient was seen, not at the far Bluetooth position");
+        // Lost: decided again (the helper is now at the wristband position)
+        l.Update(L(other), true, 2.1f, 3f, WristMotion.Moving, 0f, 62.4f);
+        Equal(2, l.LinkedTrackId, "after the patient is lost, decided again");
     }
 
     private static void StillObjectNotLinked()
@@ -175,13 +202,15 @@ internal static class LinkingTests
         float t = 0.2f;
         for (; t < 5f; t += 0.2f) l.Update(L(a, b), true, 0.55f, 3f, WristMotion.Unknown, 0f, t);
         Equal(1, l.LinkedTrackId, "A kept");
-        // The wristband is at B and says "walking"; B walks, A stands: clearly better, after 2 s
+        // The wristband is at B and says "walking"; B walks, A stands: B fits better, but A is
+        // still in view, so A keeps the link (final fixes 3)
         b.Speed = 0.6f;
         float start = t;
-        l.Update(L(a, b), true, 1f, 3f, WristMotion.Moving, 0f, t);
-        Equal(1, l.LinkedTrackId, "not at once");
-        for (t += 0.2f; t < start + 2.2f; t += 0.2f) l.Update(L(a, b), true, 1f, 3f, WristMotion.Moving, 0f, t);
-        Equal(2, l.LinkedTrackId, "B after 2 s");
+        for (; t < start + 30f; t += 0.2f) l.Update(L(a, b), true, 1f, 3f, WristMotion.Moving, 0f, t);
+        Equal(1, l.LinkedTrackId, "A kept for 30 s");
+        // A lost from view: B now
+        l.Update(L(b), true, 1f, 3f, WristMotion.Moving, 0f, t);
+        Equal(2, l.LinkedTrackId, "B once A is lost");
     }
 
     private static void ManualChoice()
