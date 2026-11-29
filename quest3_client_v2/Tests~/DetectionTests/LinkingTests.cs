@@ -20,6 +20,8 @@ internal static class LinkingTests
         run("linking: a slightly better person does not take over; a clearly better one after 2 s", Hysteresis);
         run("linking: a person chosen by hand is kept even far from the wristband, until lost", ManualChoice);
         run("linking: the linked person lost: back to the Bluetooth position", LinkedLost);
+        run("linking (final fixes 2): the linked person unseen for a moment: the link stays, the panel takes the wristband position, then the person's again", LinkedUnseenForAMoment);
+        run("linking (final fixes 2): a person not seen just now does not start a link", UnseenDoesNotLink);
         run("linking: a height cut off at the top of the view is not held against the person", CutHeightNeutral);
         run("linking: a shorter person alone at the wristband (1.25 m, patient 1.65 m: sitting) is linked", ShorterAloneLinks);
         run("linking: a shorter person still loses to one of the recorded height", MatchingBeatsShorter);
@@ -29,9 +31,38 @@ internal static class LinkingTests
     }
 
     private static Track Person(int id, float x, float z, float h = 1.65f, float speed = 0f, TrackKind kind = TrackKind.PersonCandidate) =>
-        new Track { Id = id, X = x, Z = z, Height = h, Speed = speed, Kind = kind };
+        new Track { Id = id, X = x, Z = z, LiveX = x, LiveZ = z, Height = h, Speed = speed, Kind = kind };
 
     private static List<Track> L(params Track[] t) => new List<Track>(t);
+
+    private static void LinkedUnseenForAMoment()
+    {
+        var l = new PersonLinker();
+        var p = Person(1, 0.5f, 3f);
+        l.Update(L(p), true, 0.7f, 3.2f, WristMotion.Unknown, 0f, 0f);
+        Equal(LinkState.Linked, l.State, "linked");
+        p.Fresh = false;                       // not seen for more than 0.5 s
+        l.Update(L(p), true, 1.4f, 3.1f, WristMotion.Unknown, 0f, 0.6f);
+        Equal(LinkState.Linked, l.State, "still linked while unseen");
+        Equal(1, l.LinkedTrackId, "the same person");
+        Near(1.4f, l.X, 0.001f, "panel at the wristband position meanwhile");
+        p.Fresh = true; p.LiveX = 1.6f; p.LiveZ = 3.0f;   // found again farther on
+        l.Update(L(p), true, 1.4f, 3.1f, WristMotion.Unknown, 0f, 0.8f);
+        Equal(LinkState.Linked, l.State, "linked again at once");
+        Near(1.6f, l.X, 0.001f, "panel at the person again");
+    }
+
+    private static void UnseenDoesNotLink()
+    {
+        var l = new PersonLinker();
+        var p = Person(1, 0.5f, 3f);
+        p.Fresh = false;
+        l.Update(L(p), true, 0.6f, 3.1f, WristMotion.Unknown, 0f, 0f);
+        Equal(LinkState.BleOnly, l.State, "not linked while unseen");
+        p.Fresh = true;
+        l.Update(L(p), true, 0.6f, 3.1f, WristMotion.Unknown, 0f, 0.2f);
+        Equal(LinkState.Linked, l.State, "linked once seen");
+    }
 
     private static void OnePerson()
     {
@@ -179,7 +210,7 @@ internal static class LinkingTests
     private static void CutHeightNeutral()
     {
         var l = new PersonLinker();
-        var close = new Track { Id = 1, X = -0.3f, Z = 1.2f, Height = 1.2f, HeightMaybeCut = true, Kind = TrackKind.PersonCandidate };
+        var close = new Track { Id = 1, X = -0.3f, Z = 1.2f, LiveX = -0.3f, LiveZ = 1.2f, Height = 1.2f, HeightMaybeCut = true, Kind = TrackKind.PersonCandidate };
         var other = Person(2, 0.3f, 1.2f, 1.2f);
         l.Update(L(close, other), true, 0f, 1.2f, WristMotion.Unknown, 1.60f, 0f);
         Equal(1, l.LinkedTrackId, "the one whose top is out of view (could be 1.60 m)");

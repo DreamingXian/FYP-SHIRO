@@ -23,7 +23,13 @@
 //    split for a moment) does not become a new object. Two followed objects
 //    seen as one (the sensor fills the gap between two things of similar height
 //    side by side) keep their places while merged: the merged position is
-//    between them, which is not a move. Movement is counted in
+//    between them, which is not a move. (Final fixes 2: an object is matched
+//    from where it was seen last, LiveX/LiveZ, not from the median of the last
+//    second, which lags 0.4 s behind a walker; a person not seen for a moment
+//    may be found up to 1.2 m on (2 m/s), an object that never moved only
+//    0.6 m. An object unseen for more than 0.5 s is not shown or followed
+//    (Fresh), but kept for 2 s to be found again: no line left behind.)
+//    Movement is counted in
 //    steps: the median of the last five positions must stay at least 0.3 m from
 //    a reference spot (first: the median of the first five positions) for five
 //    updates in a row (1 s at 5 Hz), seen without a gap and at a steady height.
@@ -137,6 +143,13 @@ namespace ShiroMR.Detection
         public float MaxGapInStreak = 0.5f;     // s unseen that restarts the movement count
         public float StreakHeightDiff = 0.25f;  // m height change that restarts the movement count
         public float MemoryHeightDiff = 0.25f;  // m: a remembered moved object must have a similar height
+        // Final fixes 2: a person is matched from where it was last seen (not the median of the
+        // last second, which lags 0.4 s behind a walker), and a person not seen for a moment may
+        // be found again farther away: MatchDistance + PersonMatchSpeed per second unseen beyond
+        // the first 0.25 s, up to MaxPersonMatch. Objects that never moved keep MatchDistance.
+        public float PersonMatchSpeed = 2.0f;   // m/s, a fast walk
+        public float MaxPersonMatch = 1.2f;     // m
+        public float ShowUnseenFor = 0.5f;      // s: an object unseen longer is not shown or followed (Fresh false)
         public float LostAfter = 2.0f;          // s unseen before an object is dropped
         public float RememberMovedFor = 30f;    // s a lost moved object is remembered at its spot ...
         public float RememberAfterStep = 120f;  // ... but only until this long after its last step
@@ -199,6 +212,12 @@ namespace ShiroMR.Detection
         public float StartX, StartZ;    // median of the first positions (once known)
         public bool StartKnown;
         public float FirstSeen, LastSeen;
+        /// <summary>Final fixes 2: where it was seen last (X, Z are the median of the last second,
+        /// for the step rules): what is shown and followed.</summary>
+        public float LiveX, LiveZ;
+        /// <summary>Final fixes 2: seen within ShowUnseenFor; false: kept for a moment to be found
+        /// again, but not shown and not followed.</summary>
+        public bool Fresh = true;
         public float Displacement;      // m, current position from the start
         public float MaxDisplacement;   // m, largest Displacement so far
         public float PathLength;        // m, sum of the confirmed steps
@@ -893,9 +912,9 @@ namespace ShiroMR.Detection
             for (int b = 0; b < blobs.Count; b++)
                 foreach (var t in _tracks)
                 {
-                    float d = Dist(blobs[b].X, blobs[b].Z, t.X, t.Z);
+                    float d = Dist(blobs[b].X, blobs[b].Z, t.LiveX, t.LiveZ);
                     float dh = Math.Abs(blobs[b].Top - t.Height);
-                    if (d <= s.MatchDistance && dh <= s.MatchHeightDiff) pairs.Add((d + 0.5f * dh, b, t));
+                    if (d <= MatchGate(t, now) && dh <= s.MatchHeightDiff) pairs.Add((d + 0.5f * dh, b, t));
                 }
             pairs.Sort((a, c) => a.d.CompareTo(c.d));
             var blobUsed = new bool[blobs.Count];
@@ -935,6 +954,7 @@ namespace ShiroMR.Detection
                     Height = blob.Top, HeightMaybeCut = blob.TopMaybeCut,
                     Footprint = blob.Footprint, Span = Math.Max(blob.SpanX, blob.SpanZ),
                     FirstSeen = now, LastSeen = now, SeenThisUpdate = true,
+                    LiveX = blob.X, LiveZ = blob.Z,
                 };
                 AddPosition(t, blob.X, blob.Z);
                 // A moved object that was lost here a moment ago (looked away): still moved, as
@@ -965,8 +985,22 @@ namespace ShiroMR.Detection
                     _tracks.RemoveAt(i);
                     continue;
                 }
+                t.Fresh = now - t.LastSeen <= s.ShowUnseenFor;
                 SetKind(t, Classify(t));
             }
+        }
+
+        /// <summary>
+        /// Final fixes 2: how far from where it was last seen a blob may be to continue this
+        /// object. A person (moved) not seen for a moment may have walked on; an object that never
+        /// moved keeps MatchDistance (a hidden rack is not taken over by the chair next to it).
+        /// </summary>
+        private float MatchGate(Track t, float now)
+        {
+            var s = Settings;
+            if (!t.HasMoved && t.Kind != TrackKind.PersonCandidate) return s.MatchDistance;
+            float unseen = Math.Max(0f, now - t.LastSeen - 0.25f);
+            return Math.Min(s.MaxPersonMatch, s.MatchDistance + s.PersonMatchSpeed * unseen);
         }
 
         /// <summary>A moved object that is lost is remembered at its spot for a while.</summary>
@@ -974,7 +1008,7 @@ namespace ShiroMR.Detection
         {
             var s = Settings;
             if (t.HasMoved && t.LastStepAt >= 0f && now - t.LastStepAt <= s.RememberAfterStep)
-                _movedMemory.Add((t.X, t.Z, t.Height, now + s.RememberMovedFor, t.LastStepAt));
+                _movedMemory.Add((t.LiveX, t.LiveZ, t.Height, now + s.RememberMovedFor, t.LastStepAt));
         }
 
         /// <summary>
@@ -1035,6 +1069,8 @@ namespace ShiroMR.Detection
             t.JumpSkips = 0;
 
             float oldX = t.X, oldZ = t.Z;
+            t.LiveX = blob.X;
+            t.LiveZ = blob.Z;
             AddPosition(t, blob.X, blob.Z);
             float speed = Dist(t.X, t.Z, oldX, oldZ) / dt;
             t.Speed += (speed - t.Speed) * 0.5f;

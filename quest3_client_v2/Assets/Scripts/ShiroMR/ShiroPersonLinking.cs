@@ -131,7 +131,9 @@ namespace ShiroMR.Linking
             {
                 if (t.Id == LinkedTrackId) linked = t;
                 if (t.Kind != TrackKind.PersonCandidate) continue;
-                float d = hasBle ? Dist(t.X, t.Z, bleX, bleZ) : 0f;
+                // Final fixes 2: a person not seen just now cannot start a link (it is not shown)
+                if (!t.Fresh && t.Id != LinkedTrackId) continue;
+                float d = hasBle ? Dist(t.LiveX, t.LiveZ, bleX, bleZ) : 0f;
                 if (hasBle && d > s.LinkDistance && t.Id != LinkedTrackId) continue;
                 var c = new LinkCandidate
                 {
@@ -157,10 +159,21 @@ namespace ShiroMR.Linking
                 lostNote = $"{was} is out of view: Bluetooth position";
             }
 
+            // Final fixes 2: the linked person not seen for a moment (walked fast, hidden): the link
+            // stays, so it goes on at once when the detector finds them again, but the panel does
+            // not wait at the spot where they were last seen: it takes the wristband's position
+            if (linked != null && !linked.Fresh && (State == LinkState.Linked || State == LinkState.LinkedManual))
+            {
+                if (hasBle) SetPosition(bleX, bleZ);
+                LinkedHeight = linked.Height;
+                Reason = "out of view for a moment: wristband position";
+                return;
+            }
+
             // A manual choice stays while the person is tracked
             if (State == LinkState.LinkedManual && linked != null)
             {
-                SetPosition(linked.X, linked.Z);
+                SetPosition(linked.LiveX, linked.LiveZ);
                 LinkedHeight = linked.Height;
                 Reason = $"chosen by you: {linked.Height:0.00} m";
                 return;
@@ -169,7 +182,7 @@ namespace ShiroMR.Linking
             // An automatic link ends when the Bluetooth position stays far away
             if (State == LinkState.Linked && linked != null && hasBle)
             {
-                float d = Dist(linked.X, linked.Z, bleX, bleZ);
+                float d = Dist(linked.LiveX, linked.LiveZ, bleX, bleZ);
                 if (d > s.BreakDistance)
                 {
                     if (_farSince < 0f) _farSince = now;
@@ -211,7 +224,7 @@ namespace ShiroMR.Linking
                 {
                     _challengerId = -1;
                 }
-                SetPosition(linked.X, linked.Z);
+                SetPosition(linked.LiveX, linked.LiveZ);
                 LinkedHeight = linked.Height;
                 Reason = LinkedReason(linked, current);
                 return;
@@ -252,7 +265,7 @@ namespace ShiroMR.Linking
             foreach (var t in tracks)
             {
                 if (t.Id != trackId) continue;
-                SetPosition(t.X, t.Z);
+                SetPosition(t.LiveX, t.LiveZ);
                 LinkedHeight = t.Height;
                 Reason = LinkedReason(t, _candidates.Find(c => c.TrackId == trackId));
             }
@@ -326,20 +339,20 @@ namespace ShiroMR.Linking
             float bestMiss = maxMiss;
             foreach (var t in tracks)
             {
-                if (t.Kind == TrackKind.NotPerson) continue;
+                if (t.Kind == TrackKind.NotPerson || !t.Fresh) continue;   // not seen just now: not shown either
                 float miss;
                 if (h2 < 1e-4f)
                 {
                     // Pointing straight down (or up): the horizontal distance only
-                    float ex = ox - t.X, ez = oz - t.Z;
+                    float ex = ox - t.LiveX, ez = oz - t.LiveZ;
                     miss = (float)Math.Sqrt(ex * ex + ez * ez);
                 }
                 else
                 {
                     // Where the ray passes closest to the person's vertical line
-                    float s = ((t.X - ox) * dx + (t.Z - oz) * dz) / h2;
+                    float s = ((t.LiveX - ox) * dx + (t.LiveZ - oz) * dz) / h2;
                     if (s <= 0f) continue;                      // behind the wearer
-                    float px = ox + dx * s - t.X, pz = oz + dz * s - t.Z;
+                    float px = ox + dx * s - t.LiveX, pz = oz + dz * s - t.LiveZ;
                     float y = oy + dy * s;
                     float top = floorY + t.Height + 0.1f;      // a little above the head
                     float above = y > top ? y - top : y < floorY ? floorY - y : 0f;

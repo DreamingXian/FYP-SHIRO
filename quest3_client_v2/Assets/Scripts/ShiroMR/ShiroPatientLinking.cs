@@ -197,7 +197,7 @@ namespace ShiroMR
             }
             EnsureAimMarker();
             float h = Mathf.Max(0.3f, aimed.Height);
-            _aimMarker.transform.position = new Vector3(aimed.X, probe.FloorY + h * 0.5f, aimed.Z);
+            _aimMarker.transform.position = new Vector3(aimed.LiveX, probe.FloorY + h * 0.5f, aimed.LiveZ);
             _aimMarker.transform.localScale = new Vector3(0.5f, h * 0.5f, 0.5f); // a cylinder is 2 units tall
             if (!_aimMarker.activeSelf) _aimMarker.SetActive(true);
         }
@@ -232,7 +232,7 @@ namespace ShiroMR
                 _linkers[holo.tagId] = linker;
             }
             linker.ChooseManually(chosen.Id);
-            holo.ChoosePerson(new Vector3(chosen.X, 0f, chosen.Z), chosen.Height, $"chosen by you: {chosen.Height:0.00} m");
+            holo.ChoosePerson(new Vector3(chosen.LiveX, 0f, chosen.LiveZ), chosen.Height, $"chosen by you: {chosen.Height:0.00} m");
             AimedTrackId = -1;
             if (_aimMarker != null) _aimMarker.SetActive(false);
             Debug.Log($"[SHIRO LINK] {holo.tagId}: person #{chosen.Id} ({chosen.Height:0.00} m) chosen by hand");

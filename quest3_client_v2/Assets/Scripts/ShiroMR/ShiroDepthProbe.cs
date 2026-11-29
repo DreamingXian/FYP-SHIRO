@@ -500,13 +500,16 @@ namespace ShiroMR
                 var m = _markers[i];
                 if (i >= tracks.Count) { m.root.SetActive(false); continue; }
                 var t = tracks[i];
+                // Final fixes 2: an object not seen just now is not drawn (no line left behind
+                // where a person was); it is still followed for a moment to be found again
+                if (!t.Fresh) { m.root.SetActive(false); continue; }
                 m.root.SetActive(true);
 
                 Color col = t.Kind == TrackKind.PersonCandidate ? new Color(0.1f, 1f, 0.4f)
                           : t.Kind == TrackKind.StillObject ? new Color(1f, 0.85f, 0.2f)
                           : new Color(0.6f, 0.6f, 0.6f);
-                Vector3 bottom = new Vector3(t.X, _floorY, t.Z);
-                Vector3 top = new Vector3(t.X, _floorY + t.Height, t.Z);
+                Vector3 bottom = new Vector3(t.LiveX, _floorY, t.LiveZ);
+                Vector3 top = new Vector3(t.LiveX, _floorY + t.Height, t.LiveZ);
                 m.line.SetPosition(0, bottom);
                 m.line.SetPosition(1, top);
                 m.line.startColor = m.line.endColor = col;
