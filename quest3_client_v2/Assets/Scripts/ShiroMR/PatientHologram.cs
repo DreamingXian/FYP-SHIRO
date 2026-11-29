@@ -9,8 +9,9 @@
 // status (red needs help, amber check, blue OK, grey not heard). It keeps the
 // same size to the eye at any distance. A tap (ray or fingertip) opens the
 // details: SpO2, battery, movement, how the position is found, and the controls
-// (move, choose the person, headboard or bedside, automatic, profile and
-// history). The positioning logic is version 1's, with the edge server's best
+// (move, choose the person, head of the bed or beside it on the left "<" or
+// right ">", on the wall there when the bed stands close to one, automatic,
+// profile and history). The positioning logic is version 1's, with the edge server's best
 // position (LiDAR before Bluetooth) and a 15 cm hold: the tag stands still for
 // small moves of the position and glides to a new place (GlideToTarget).
 // =============================================================================
@@ -53,6 +54,8 @@ namespace ShiroMR
 
         [Header("Clinical Docking & Tracking Modes")]
         public PatientDockMode dockMode = PatientDockMode.Headboard;
+        [Tooltip("Beside the bed: on its right (true) or left, as seen from the foot of the bed")]
+        public bool bedSideRight = true;
         public PatientTrackingState trackingState = PatientTrackingState.BedDocked;
         public bool isPersonDetected = false;
         public Vector3 detectedPersonPosition;
@@ -125,8 +128,10 @@ namespace ShiroMR
         // Interactive HUD Buttons
         private Button _reattachBtn;
         private TMP_Text _reattachBtnText;
-        private Button _dockToggleBtn;
-        private TMP_Text _dockToggleBtnText;
+        // At the bed (final fixes 2): "<" beside on the left, "Head" at the head, ">" on the right
+        private ShiroButton _dockLeftBtn;
+        private ShiroButton _dockHeadBtn;
+        private ShiroButton _dockRightBtn;
         private Button _cancelAimBtn;
         private TMP_Text _cancelAimBtnText;
         private Button _autoBtn;            // ends a choice made by hand (pinned spot or chosen person)
@@ -216,9 +221,7 @@ namespace ShiroMR
                     {
                         if (WardSpatialManager.Instance != null && _assignedWardBed != null)
                         {
-                            Vector3 bedBase = (dockMode == PatientDockMode.Headboard)
-                                ? WardSpatialManager.Instance.GetBedHeadboardWorldPosition(_assignedWardBed)
-                                : WardSpatialManager.Instance.GetBedSideWorldPosition(_assignedWardBed);
+                            Vector3 bedBase = DockBase();
                             _customBedOffset = newPos - bedBase;
                         }
                         _targetPosition = newPos;
@@ -267,9 +270,7 @@ namespace ShiroMR
                 {
                     if (WardSpatialManager.Instance != null && _assignedWardBed != null)
                     {
-                        Vector3 bedBase = (dockMode == PatientDockMode.Headboard)
-                            ? WardSpatialManager.Instance.GetBedHeadboardWorldPosition(_assignedWardBed)
-                            : WardSpatialManager.Instance.GetBedSideWorldPosition(_assignedWardBed);
+                        Vector3 bedBase = DockBase();
                         _targetPosition = bedBase + _customBedOffset;
                     }
                     transform.position = _targetPosition;
@@ -449,7 +450,9 @@ namespace ShiroMR
             {
                 if (WardSpatialManager.Instance != null && _assignedWardBed != null)
                 {
-                    _hudContainer.transform.rotation = WardSpatialManager.Instance.GetBedHeadboardRotation(_assignedWardBed);
+                    _hudContainer.transform.rotation = dockMode == PatientDockMode.Bedside
+                        ? WardSpatialManager.Instance.GetBedSidePlace(_assignedWardBed, bedSideRight).rotation
+                        : WardSpatialManager.Instance.GetBedHeadboardRotation(_assignedWardBed);
                 }
             }
             else
@@ -762,9 +765,7 @@ namespace ShiroMR
                 Vector3 bedBase;
                 if (WardSpatialManager.Instance != null && _assignedWardBed != null)
                 {
-                    bedBase = (dockMode == PatientDockMode.Headboard)
-                        ? WardSpatialManager.Instance.GetBedHeadboardWorldPosition(_assignedWardBed)
-                        : WardSpatialManager.Instance.GetBedSideWorldPosition(_assignedWardBed);
+                    bedBase = DockBase();
                 }
                 else
                 {
@@ -1022,21 +1023,63 @@ namespace ShiroMR
         }
 
         /// <summary>
-        /// Toggles between Headboard and Bedside mounting in Bed-Docked mode
+        /// Toggles between Headboard and Bedside mounting in Bed-Docked mode (the hand slate).
+        /// Beside the bed it takes the side with room for the tag (WardSpatialManager).
         /// </summary>
         public void ToggleDockMode()
         {
-            dockMode = (dockMode == PatientDockMode.Headboard) ? PatientDockMode.Bedside : PatientDockMode.Headboard;
+            if (dockMode == PatientDockMode.Headboard)
+            {
+                bool right = WardSpatialManager.Instance == null || _assignedWardBed == null
+                    || WardSpatialManager.Instance.PreferredBedSideRight(_assignedWardBed);
+                PlaceBesideBed(right);
+            }
+            else PlaceAtHeadOfBed();
+        }
+
+        /// <summary>The tag at the head of the bed (the "Head" button).</summary>
+        public void PlaceAtHeadOfBed() => SetDock(PatientDockMode.Headboard, bedSideRight);
+
+        /// <summary>
+        /// Final fixes 2: the tag beside the bed on its left ("&lt;") or right ("&gt;") side, as
+        /// seen from the foot of the bed. With little floor between the bed and a wall on that
+        /// side it goes flat on the wall, never inside it.
+        /// </summary>
+        public void PlaceBesideBed(bool right) => SetDock(PatientDockMode.Bedside, right);
+
+        private void SetDock(PatientDockMode mode, bool right)
+        {
+            dockMode = mode;
+            bedSideRight = right;
+            _customBedOffset = Vector3.zero;   // a place chosen with a button is exact
+            _glideReady = false;
 
             if (trackingState == PatientTrackingState.BedDocked && WardSpatialManager.Instance != null && _assignedWardBed != null)
             {
-                _targetPosition = (dockMode == PatientDockMode.Headboard)
-                    ? WardSpatialManager.Instance.GetBedHeadboardWorldPosition(_assignedWardBed)
-                    : WardSpatialManager.Instance.GetBedSideWorldPosition(_assignedWardBed);
+                _targetPosition = DockBase();
             }
 
-            SetStatusBanner(dockMode == PatientDockMode.Headboard ? "Tag at the head of the bed" : "Tag beside the bed", 2.5f, ShiroTheme.OkText);
+            SetStatusBanner($"Tag {DockPlaceWords()}", 2.5f, ShiroTheme.OkText);
             RefreshUiText();
+        }
+
+        /// <summary>Where the tag stands at the bed: the head of the bed, or beside it (left or right).</summary>
+        private Vector3 DockBase()
+        {
+            var space = WardSpatialManager.Instance;
+            if (space == null || _assignedWardBed == null) return _targetPosition;
+            return dockMode == PatientDockMode.Headboard
+                ? space.GetBedHeadboardWorldPosition(_assignedWardBed)
+                : space.GetBedSidePlace(_assignedWardBed, bedSideRight).position;
+        }
+
+        /// <summary>"at the head of the bed", "beside the bed, on the left (on the wall)"...</summary>
+        private string DockPlaceWords()
+        {
+            if (dockMode == PatientDockMode.Headboard) return "at the head of the bed";
+            bool onWall = WardSpatialManager.Instance != null && _assignedWardBed != null
+                && WardSpatialManager.Instance.GetBedSidePlace(_assignedWardBed, bedSideRight).onWall;
+            return $"beside the bed, on the {(bedSideRight ? "right" : "left")}{(onWall ? " (on the wall)" : "")}";
         }
 
         private void SetStatusBanner(string message, float duration, Color color)
@@ -1056,7 +1099,7 @@ namespace ShiroMR
 
             if (trackingState == PatientTrackingState.BedDocked)
             {
-                string place = dockMode == PatientDockMode.Headboard ? "at the head of the bed" : "beside the bed";
+                string place = DockPlaceWords();
                 _statusBannerText.text = $"Tag {place}{(_customBedOffset != Vector3.zero ? " (moved by you)" : "")}";
                 _statusBannerText.color = ShiroTheme.TextDim;
             }
@@ -1335,12 +1378,10 @@ namespace ShiroMR
                 bool chosenByHand = _isManuallyLocked || _hudMovedByHand || depthLinkState == ShiroMR.Linking.LinkState.LinkedManual;
                 _autoBtn.gameObject.SetActive(trackingState == PatientTrackingState.InTransit && chosenByHand);
             }
-            if (_dockToggleBtn != null)
-            {
-                _dockToggleBtn.gameObject.SetActive(trackingState == PatientTrackingState.BedDocked);
-                if (_dockToggleBtnText != null)
-                    _dockToggleBtnText.text = dockMode == PatientDockMode.Headboard ? "Beside bed" : "Head of bed";
-            }
+            bool atBed = trackingState == PatientTrackingState.BedDocked;
+            if (_dockLeftBtn != null) _dockLeftBtn.gameObject.SetActive(atBed);
+            if (_dockHeadBtn != null) _dockHeadBtn.gameObject.SetActive(atBed);
+            if (_dockRightBtn != null) _dockRightBtn.gameObject.SetActive(atBed);
             if (_reattachBtnText != null) _reattachBtnText.text = LinkingOn ? "Choose person" : "Pin to a spot";
 
             if (_bannerStatusTimer <= 0f)
@@ -1521,11 +1562,17 @@ namespace ShiroMR
             _reattachBtn = reattach.UiButton;
             _reattachBtnText = reattach.Label;
 
-            // Second row, left: one of three, by state (head of bed / beside it, automatic, cancel)
-            var dock = ShiroUIKit.Button(d, "Dock", "Beside bed", ButtonKind.Secondary, ToggleDockMode, 12f);
-            ShiroUIKit.Place(dock, 20, 166, bw, 30);
-            _dockToggleBtn = dock.UiButton;
-            _dockToggleBtnText = dock.Label;
+            // Second row, left: one of three, by state (at the bed: "<" Head ">", automatic, cancel).
+            // "<" and ">" put the tag beside the bed on its left or right, as seen from the foot
+            // of the bed (on the wall there when the bed stands close to one)
+            const float arrowW = 30f;
+            float headW = bw - 2f * (arrowW + 4f);
+            _dockLeftBtn = ShiroUIKit.Button(d, "DockLeft", "<", ButtonKind.Secondary, () => PlaceBesideBed(false), 14f);
+            ShiroUIKit.Place(_dockLeftBtn, 20, 166, arrowW, 30);
+            _dockHeadBtn = ShiroUIKit.Button(d, "DockHead", "Head", ButtonKind.Secondary, PlaceAtHeadOfBed, 12f);
+            ShiroUIKit.Place(_dockHeadBtn, 20 + arrowW + 4f, 166, headW, 30);
+            _dockRightBtn = ShiroUIKit.Button(d, "DockRight", ">", ButtonKind.Secondary, () => PlaceBesideBed(true), 14f);
+            ShiroUIKit.Place(_dockRightBtn, 20 + bw - arrowW, 166, arrowW, 30);
 
             var auto = ShiroUIKit.Button(d, "Auto", "Automatic", ButtonKind.Primary, ReturnToAuto, 12f);
             ShiroUIKit.Place(auto, 20, 166, bw, 30);
