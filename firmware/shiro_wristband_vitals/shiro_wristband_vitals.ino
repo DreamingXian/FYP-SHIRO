@@ -1,6 +1,6 @@
 /*
  * =========================================================================================
- *   SHIRO Wristband Tag - Physiological & Kinematic Telemetry Node (V5.5 - Protocol 2)
+ *   SHIRO Wristband Tag - Physiological & Kinematic Telemetry Node (V5.7 - Protocol 2)
  *   Hardware: Seeed Studio XIAO ESP32-C6
  *   Sensors:  HW-605 (MAX30102 PPG) + MPU-6050 (6-DOF IMU) via I2C (SDA: D4, SCL: D5)
  *   Battery:  100k/100k Divider on BAT+ to D0
@@ -23,12 +23,22 @@
  *   for 20-80 ms), and the forearm must then lie flat and have turned at least 50 degrees
  *   (fall_detector.h, phase 4); walking also needs the forearm hanging, and the step
  *   rhythm is the strongest repeat at 0.36-1.3 s (motion_classifier.h).
+ *   V5.6 (final fixes, 29 Nov 2026): the battery level no longer jumps when the cable is
+ *   plugged in or pulled (battery_gauge.h): the charger's rise is taken off, and the level
+ *   moves one way at most 1 % a minute. A [BATTERY] line every 10 s gives its numbers.
+ *   V5.7 (final fixes, 29 Nov 2026): the pulse sensor (HW-605) was checked only at start-up;
+ *   one that did not answer then stayed "PPG FAULT" until a restart. It is now set up
+ *   again every 5 s while in fault, and a sensor that stops delivering samples for 3 s
+ *   while awake goes to fault (and so is retried). The battery level is kept in flash and
+ *   a restart shows the lower of it and the voltage's (a restart just after charging
+ *   showed 48 % for a battery at 39 %); while charging it rises at most 1 % per 3 minutes.
  *
  *   Files in this sketch folder:
  *     fall_detector.h  - fall state machine, its fall-check report and its self-test
  *     shiro_packet.h   - telemetry packet (identical copy in shiro_anchor_node)
  *     vitals_filter.h  - accepted vitals range and beat smoothing
  *     motion_classifier.h - motion state from the step rhythm and the forearm (V5.4, V5.5)
+ *     battery_gauge.h  - battery level from the voltage, charging and its settling (V5.6)
  *   The wristband and ALL anchors must run the same protocol version: flash them together.
  * =========================================================================================
  */
@@ -46,6 +56,8 @@
 #include "vitals_filter.h"
 #include "pulse_estimator.h"
 #include "motion_classifier.h"
+#include "battery_gauge.h"
+#include <Preferences.h>
 
 // Set to 1 for bench testing only: a firm shake (>= 1.8 g) then starts 1 Hz active
 // mode without the dashboard. Must be 0 on a wristband worn by a patient.
@@ -104,6 +116,13 @@ const float VOLTAGE_DIVIDER_RATIO = 2.0f; // Halved by 100k:100k divider
 MAX30105 particleSensor;
 bool maxReady = false;
 const uint8_t PPG_LED_CURRENT = 0x24;   // red and infrared LED current, about 7 mA
+// V5.7: a pulse sensor in fault is set up again every 5 s; one that is awake but delivers
+// no sample for 3 s (lost its power or its wires for a moment) goes to fault
+unsigned long lastPpgRetry = 0;
+unsigned long lastPpgSampleMs = 0;
+bool ppgWasAwake = false;
+const unsigned long PPG_RETRY_INTERVAL_MS = 5000;
+const unsigned long PPG_SILENT_FAULT_MS = 3000;
 
 // Raw pulse-signal recorder (see SHIRO_PPG_RECORDER above)
 bool ppgRecording = false;
@@ -240,56 +259,71 @@ const char* classifyWristbandMotion(float g) {
 #endif
 
 // -----------------------------------------------------------------------------
-// Battery Sensing & Charging Logic (Zero-Solder Detection)
+// Battery Sensing & Charging Logic (V5.6: battery_gauge.h)
 // -----------------------------------------------------------------------------
+// The level comes from BatteryGauge: the median and average of the readings, the
+// charger's rise taken off while charging, and a level that moves one way only, at most
+// 1 % a minute. Charging: the USB cable to a PC, or the voltage's step up on a charger.
+BatteryGauge batteryGauge;
 int currentBatteryPct = 100;
 float currentVBat = 4.2f;
 bool isCharging = false;
 unsigned long lastBatteryCheckTime = 0;
 const unsigned long BATTERY_CHECK_INTERVAL = 1000;
-
-float vBatHistory[6] = {4.2, 4.2, 4.2, 4.2, 4.2, 4.2};
-int vBatHistoryIndex = 0;
+unsigned long lastBatteryLine = 0;
+const unsigned long BATTERY_LINE_INTERVAL = 10000;
 
 float readBatteryVoltage() {
   uint32_t rawMvSum = 0;
-  const int SAMPLES = 8;
+  const int SAMPLES = 16;
   for (int i = 0; i < SAMPLES; i++) {
     rawMvSum += analogReadMilliVolts(BATTERY_ADC_PIN);
-    delay(2);
+    delayMicroseconds(500);
   }
   float vPin = (rawMvSum / (float)SAMPLES) / 1000.0f;
   float vBat = vPin * VOLTAGE_DIVIDER_RATIO;
   return vBat;
 }
 
-int calculateBatteryPercentage(float vBat) {
-  if (vBat >= 4.18f) return 100;
-  if (vBat <= 3.30f) return 0;
+// V5.7: the level shown is kept in flash (when it changes, from 15 s after start), so a
+// restart does not show the voltage's level while the battery is still raised by charging
+Preferences batteryStore;
+bool batteryStoreOpen = false;
+int batteryPctSaved = -1;
 
-  if (vBat >= 4.00f) {
-    return 85 + (int)((vBat - 4.00f) / (4.18f - 4.00f) * 15.0f);
-  } else if (vBat >= 3.75f) {
-    return 50 + (int)((vBat - 3.75f) / (4.00f - 3.75f) * 35.0f);
-  } else if (vBat >= 3.60f) {
-    return 20 + (int)((vBat - 3.60f) / (3.75f - 3.60f) * 30.0f);
-  } else {
-    return (int)((vBat - 3.30f) / (3.60f - 3.30f) * 20.0f);
+void restoreBatteryLevel() {
+  batteryStoreOpen = batteryStore.begin("shiro_bat", false);
+  if (!batteryStoreOpen) return;
+  batteryPctSaved = batteryStore.getShort("pct", -1);
+  if (batteryPctSaved >= 0) batteryGauge.restoreLevel(batteryPctSaved, (uint32_t)millis());
+}
+
+void updateBattery(unsigned long now) {
+  batteryGauge.update(readBatteryVoltage(), usb_serial_jtag_is_connected(), (uint32_t)now);
+  currentVBat = batteryGauge.voltage();
+  currentBatteryPct = batteryGauge.percent();
+  isCharging = batteryGauge.isCharging();
+  if (batteryStoreOpen && now >= 15000 && currentBatteryPct != batteryPctSaved) {
+    batteryStore.putShort("pct", (int16_t)currentBatteryPct);
+    batteryPctSaved = currentBatteryPct;
   }
 }
 
-bool detectCharging(float vBat) {
-  if (usb_serial_jtag_is_connected()) {
-    return true;
+// -----------------------------------------------------------------------------
+// HW-605 (MAX30102) set-up, at start and again while it is in fault (V5.7)
+// -----------------------------------------------------------------------------
+bool initPulseSensor() {
+  bool ok = particleSensor.begin(Wire, I2C_SPEED_STANDARD);
+  if (ok) {
+    // 400 samples per second averaged by 4 = 100 samples per second, red + infrared
+    particleSensor.setup(PPG_LED_CURRENT, 4, 2, 400, 411, 4096);
+    particleSensor.setPulseAmplitudeRed(PPG_LED_CURRENT);
+    particleSensor.setPulseAmplitudeGreen(0);
   }
-  if (vBat >= 4.18f) {
-    return true;
-  }
-  float oldestVBat = vBatHistory[(vBatHistoryIndex + 1) % 6];
-  if (vBat - oldestVBat >= 0.035f) {
-    return true;
-  }
-  return false;
+  // The library's begin() starts the bus on its default pins: back to ours (the MPU-6050 shares it)
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000);
+  return ok;
 }
 
 // -----------------------------------------------------------------------------
@@ -650,7 +684,7 @@ void setup() {
   delay(1500);
 
   Serial.println("\n==========================================================");
-  Serial.println("  SHIRO Wristband Tag - Adaptive Telemetry (V5.5 - Protocol 2)");
+  Serial.println("  SHIRO Wristband Tag - Adaptive Telemetry (V5.7 - Protocol 2)");
   Serial.println("  Hardware: Seeed Studio XIAO ESP32-C6");
   Serial.println("==========================================================");
 
@@ -682,27 +716,24 @@ void setup() {
                 selfTest.armDropIgnored ? "ignored" : "FALSE ALARM");
 
   // 4. Initialize HW-605 (MAX30102)
-  if (particleSensor.begin(Wire, I2C_SPEED_STANDARD)) {
-    // 400 samples per second averaged by 4 = 100 samples per second, red + infrared
-    particleSensor.setup(PPG_LED_CURRENT, 4, 2, 400, 411, 4096);
-    particleSensor.setPulseAmplitudeRed(PPG_LED_CURRENT);
-    particleSensor.setPulseAmplitudeGreen(0);
-    maxReady = true;
+  maxReady = initPulseSensor();
+  if (maxReady) {
     Serial.println("[OK] HW-605 (MAX30102) Initialized.");
   } else {
-    Serial.println("[FAIL] HW-605 not responding. Vitals are OFF. The fault is reported in every packet.");
+    Serial.println("[FAIL] HW-605 not responding. Vitals are OFF until it answers (tried again every 5 s).");
+    Serial.println("       The fault is reported in every packet.");
   }
-
-  Wire.begin(I2C_SDA, I2C_SCL);
-  Wire.setClock(100000);
+  lastPpgRetry = millis();
 
   // 5. Initialize Battery Sense ADC (Pin D0)
   pinMode(BATTERY_ADC_PIN, INPUT);
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);
-  currentVBat = readBatteryVoltage();
-  currentBatteryPct = calculateBatteryPercentage(currentVBat);
-  Serial.printf("[OK] Battery Monitoring Initialized: %.2fV (%d%%)\n", currentVBat, currentBatteryPct);
+  restoreBatteryLevel();
+  if (batteryPctSaved >= 0) Serial.printf("[OK] Battery level kept from before the restart: %d%%\n", batteryPctSaved);
+  updateBattery(millis());
+  Serial.printf("[OK] Battery Monitoring Initialized: %.2fV (%d%%)%s\n", currentVBat, currentBatteryPct,
+                isCharging ? ", charging" : "");
 
   // 6. Initialize BLE Device, GATT Server & Control Characteristic
   BLEDevice::init("SHIRO-WRISTBAND");
@@ -920,9 +951,27 @@ void loop() {
     }
   }
 
+  // 3a. V5.7: the pulse sensor in fault is set up again every 5 s. Once it answers it
+  //     joins the present mode: asleep in the 3-minute pause, awake in a measurement.
+  if (!maxReady && now - lastPpgRetry >= PPG_RETRY_INTERVAL_MS) {
+    lastPpgRetry = now;
+    if (initPulseSensor()) {
+      maxReady = true;
+      ppgWasAwake = false;
+      if (vitalsMode == MODE_PASSIVE_SLEEP) {
+        particleSensor.shutDown();
+        maxSensorSleeping = true;
+      } else {
+        maxSensorSleeping = false;
+      }
+      Serial.println("[PPG] HW-605 answers again: vitals are back on.");
+    }
+  }
+
   // 3. Process MAX30102 I2C Samples (Only when sensor is awake)
   if (maxReady && !maxSensorSleeping) {
-    particleSensor.check();
+    if (!ppgWasAwake) { ppgWasAwake = true; lastPpgSampleMs = now; }
+    if (particleSensor.check() > 0) lastPpgSampleMs = now;
 
     while (particleSensor.available()) {
       uint32_t irVal  = particleSensor.getFIFOIR();
@@ -968,19 +1017,41 @@ void loop() {
       (void)newEstimate;
 #endif
     }
+
+    // Awake but no sample for 3 s: the sensor lost its power or its wires for a moment
+    if (now - lastPpgSampleMs >= PPG_SILENT_FAULT_MS) {
+      maxReady = false;
+      ppgWasAwake = false;
+      maxSensorSleeping = false;
+      lastPpgRetry = now;
+      beatAvg = 0;
+      spo2Avg = 0;
+      touchState = 0;
+      pulse.reset();
+#if SHIRO_PPG_RECORDER
+      ppgStop("sensor fault");
+#endif
+      Serial.println("[PPG] FAULT: HW-605 delivered no sample for 3 s. Vitals are OFF until it answers (tried every 5 s).");
+    }
+  } else {
+    ppgWasAwake = false;
   }
 
   // 4. Periodic Battery Check (Every 1 second)
   if (now - lastBatteryCheckTime >= BATTERY_CHECK_INTERVAL) {
     lastBatteryCheckTime = now;
-    float newVBat = readBatteryVoltage();
-    currentVBat = (currentVBat * 0.7f) + (newVBat * 0.3f);
-    currentBatteryPct = calculateBatteryPercentage(currentVBat);
-
-    vBatHistory[vBatHistoryIndex] = currentVBat;
-    vBatHistoryIndex = (vBatHistoryIndex + 1) % 6;
-
-    isCharging = detectCharging(currentVBat);
+    updateBattery(now);
+  }
+  // V5.6: the battery's numbers every 10 s (the level, the voltage, and while charging
+  // the rise taken off: "measured" at the plug-in step, or the default)
+  if (!ppgRecording && now - lastBatteryLine >= BATTERY_LINE_INTERVAL) {
+    lastBatteryLine = now;
+    Serial.printf("[BATTERY] %d%% shown, %d%% from the voltage | %.3f V, without the charger %.3f V | %s",
+                  currentBatteryPct, batteryGauge.targetPercent(), currentVBat, batteryGauge.restVoltage(),
+                  isCharging ? "charging" : "on battery");
+    if (isCharging) Serial.printf(", rise %.3f V (%s)", batteryGauge.chargeRise(),
+                                  batteryGauge.chargeRiseMeasured() ? "measured" : "default");
+    Serial.println();
   }
 
   // 4b. V5.4: the motion state's numbers and the direction of gravity, once a second

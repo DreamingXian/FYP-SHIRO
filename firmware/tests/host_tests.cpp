@@ -26,6 +26,7 @@
 #include "../shiro_wristband_vitals/shiro_packet.h"
 #include "../shiro_wristband_vitals/vitals_filter.h"
 #include "../shiro_wristband_vitals/motion_classifier.h"
+#include "../shiro_wristband_vitals/battery_gauge.h"
 #include "../shiro_lidar_node/rplidar_protocol.h"
 #include "../shiro_lidar_node/scan_frame.h"
 
@@ -1458,6 +1459,201 @@ static void testLidarFrame() {
   CHECK(scanframe::pack(turn, 0, 0, 0, out, scanframe::FRAME_SIZE - 1) == 0);
 }
 
+// ---------------------------------------------------------------------------
+// V5.6 battery level (battery_gauge.h)
+// ---------------------------------------------------------------------------
+// A battery read once a second: the voltage it would have without a charger (`rest`),
+// plus what the charger or the settling adds, plus ADC noise of +/-0.02 V.
+struct BatterySim {
+  BatteryGauge g;
+  uint32_t t = 1000;
+  uint32_t seed = 12345u;
+  int lowest = 1000, highest = -1, rises = 0, falls = 0;
+  float noise() {
+    seed = seed * 1664525u + 1013904223u;
+    return ((float)(seed >> 8) / 16777216.0f - 0.5f) * 0.04f;
+  }
+  void resetRange() { lowest = 1000; highest = -1; rises = 0; falls = 0; }
+  // `volts(s)` gives the battery voltage s seconds into this stretch
+  template <class F>
+  void run(int seconds, bool usb, F volts) {
+    for (int s = 0; s < seconds; s++, t += 1000) {
+      const int before = g.percent();
+      g.update(volts((float)s) + noise(), usb, t);
+      const int p = g.percent();
+      if (p > before) rises++;
+      if (p < before) falls++;
+      if (p < lowest) lowest = p;
+      if (p > highest) highest = p;
+    }
+  }
+};
+
+static void testBatteryCharging() {
+  section("V5.6 battery: plug in at 7 %, charge 48 min, unplug (the case of 29 Nov 2026)");
+  BatterySim b;
+  const float start = 3.41f, perSecond = 0.245f / (48.0f * 60.0f), riseV = 0.09f;
+  b.run(120, false, [&](float) { return start; });
+  const int beforePlug = b.g.percent();
+  CHECK(beforePlug >= 6 && beforePlug <= 8);
+  CHECK(!b.g.isCharging());
+
+  // Plugged in: the charger adds 0.09 V at once (the old level jumped 7 -> 13 %)
+  b.resetRange();
+  b.run(180, true, [&](float s) { return start + s * perSecond + riseV; });
+  std::printf("  plugged in: %d %% before, at most %d %% in the first 3 min (old: %d %%), rise %.3f V measured %d\n",
+              beforePlug, b.highest, batteryPercentFromVoltage(start + riseV), b.g.chargeRise(),
+              b.g.chargeRiseMeasured() ? 1 : 0);
+  CHECK(b.g.isCharging());
+  CHECK(b.highest <= beforePlug + 2);
+  CHECK(b.g.chargeRiseMeasured());
+  CHECK(nearly(b.g.chargeRise(), riseV, 0.02f));
+
+  b.resetRange();
+  const float at3 = start + 180.0f * perSecond;
+  b.run(45 * 60, true, [&](float s) { return at3 + s * perSecond + riseV; });
+  const float restEnd = start + 48.0f * 60.0f * perSecond;   // 3.655 V: 31 %
+  const int atUnplug = b.g.percent();
+  std::printf("  after 48 min: %d %% shown, the battery %d %% (old: %d %%)\n", atUnplug,
+              batteryPercentFromVoltage(restEnd), batteryPercentFromVoltage(restEnd + riseV));
+  CHECK(b.falls == 0);
+  // Never ahead of the battery by more than 3 %; behind by the charger's rate limit at most
+  CHECK(atUnplug >= batteryPercentFromVoltage(restEnd) - 9 && atUnplug <= batteryPercentFromVoltage(restEnd) + 3);
+
+  // Unplugged: the voltage drops at once and settles for minutes (old: 50 -> 36 -> 31 %)
+  b.resetRange();
+  b.run(5 * 60, false, [&](float s) {
+    return restEnd - s * (0.001f / 60.0f) + 0.025f * std::exp(-s / 90.0f);
+  });
+  std::printf("  5 min after unplugging: %d %% to %d %% (lowest %d %%)\n", atUnplug, b.g.percent(), b.lowest);
+  CHECK(!b.g.isCharging());
+  CHECK(b.rises == 0);
+  CHECK(atUnplug - b.lowest <= 2);
+
+  // Held back by the charging limit: 30 min after charging (the cell settled) the level
+  // catches up with the battery, once
+  b.resetRange();
+  const float at5 = restEnd - 5.0f * 0.001f;
+  b.run(40 * 60, false, [&](float s) { return at5 - s * (0.001f / 60.0f); });
+  const int realAfter = batteryPercentFromVoltage(at5 - 40.0f * 0.001f);
+  std::printf("  45 min after unplugging: %d %% shown, the battery %d %% (%d rise)\n", b.g.percent(), realAfter, b.rises);
+  CHECK(b.rises <= 1);
+  CHECK(std::abs(b.g.percent() - realAfter) <= 2);
+}
+
+static void testBatteryChargingBuildUp() {
+  section("V5.6 battery: the cell's own rise builds up while charging (the case of 29 Nov 2026, 01:54)");
+  // 12 % at the plug-in, an hour on the cable, the battery really at about 36 % after it.
+  // The charging voltage: the battery + the charger's step 0.09 V + the cell's own rise,
+  // which builds up to 0.12 V (15 min) and goes away after the cable is pulled (10 min).
+  // V5.6 as first flashed followed it to 57 % and then fell 1 % a minute.
+  BatterySim b;
+  const float start = 3.48f, end = 3.68f, minutes = 61.0f;
+  const float perSecond = (end - start) / (minutes * 60.0f);
+  b.run(120, false, [&](float) { return start; });
+  const int beforePlug = b.g.percent();
+  b.resetRange();
+  b.run((int)(minutes * 60), true, [&](float s) {
+    return start + s * perSecond + 0.09f + 0.12f * (1.0f - std::exp(-s / 900.0f));
+  });
+  const int atUnplug = b.g.percent();
+  const int real = batteryPercentFromVoltage(end);
+  std::printf("  charged an hour: %d %% -> %d %% shown, the battery %d %%, the voltage said %d %%\n",
+              beforePlug, atUnplug, real, batteryPercentFromVoltage(end + 0.12f));
+  CHECK(b.falls == 0);
+  CHECK(atUnplug <= real + 3);
+  CHECK(atUnplug >= real - 5);
+  b.resetRange();
+  b.run(20 * 60, false, [&](float s) { return end + 0.12f * std::exp(-s / 600.0f); });
+  std::printf("  20 min after unplugging: %d %% to %d %%\n", atUnplug, b.g.percent());
+  CHECK(b.rises == 0);
+  CHECK(atUnplug - b.lowest <= 3);
+}
+
+static void testBatteryNoiseAndDrain() {
+  section("V5.6 battery: noise, a normal drain, an empty battery");
+  {  // Steady at 3.85 V with noise and a dip of 0.15 V every 7 s (radio bursts): the level stays
+    BatterySim b;
+    uint32_t n = 0;
+    b.run(30, false, [&](float) { return 3.85f; });
+    b.resetRange();
+    b.run(30 * 60, false, [&](float) { return (n++ % 7 == 0) ? 3.70f : 3.85f; });
+    std::printf("  steady 3.85 V for 30 min with dips: %d to %d %%\n", b.lowest, b.highest);
+    CHECK(b.highest - b.lowest <= 1);
+  }
+  {  // 3.95 V to 3.55 V in two hours: follows, never up
+    BatterySim b;
+    b.run(30, false, [&](float) { return 3.95f; });
+    b.resetRange();
+    const float drop = 0.40f / 7200.0f;
+    b.run(7200, false, [&](float s) { return 3.95f - s * drop; });
+    std::printf("  3.95 -> 3.55 V in 2 h: %d %% at the end, the battery %d %%\n", b.g.percent(),
+                batteryPercentFromVoltage(3.55f));
+    CHECK(b.rises == 0);
+    CHECK(std::abs(b.g.percent() - batteryPercentFromVoltage(3.55f)) <= 4);
+  }
+  {  // Nearly empty: 3.40 V to 3.30 V in 8 minutes; the level reaches 0 soon after
+    BatterySim b;
+    b.run(30, false, [&](float) { return 3.40f; });
+    b.run(8 * 60, false, [&](float s) { return 3.40f - s * (0.10f / 480.0f); });
+    b.run(2 * 60, false, [&](float) { return 3.29f; });
+    std::printf("  empty battery: %d %% shown\n", b.g.percent());
+    CHECK(b.g.percent() <= 1);
+  }
+}
+
+static void testBatteryChargerAndStart() {
+  section("V5.6 battery: a plain charger (no USB data), start on the cable, bad readings");
+  {
+    BatterySim b;
+    b.run(120, false, [&](float) { return 3.70f; });
+    const int before = b.g.percent();
+    b.run(10, false, [&](float) { return 3.79f; });     // the charger's step
+    CHECK(b.g.isCharging());
+    b.run(30, false, [&](float) { return 3.79f; });
+    CHECK(b.g.chargeRiseMeasured());
+    CHECK(nearly(b.g.chargeRise(), 0.09f, 0.02f));
+    CHECK(b.g.percent() <= before + 1);
+    b.run(30, false, [&](float) { return 3.70f; });     // pulled
+    CHECK(!b.g.isCharging());
+  }
+  {  // Started on the PC cable: the step was not seen, the default rise applies
+    BatterySim b;
+    b.run(60, true, [&](float) { return 3.50f; });
+    CHECK(b.g.isCharging());
+    CHECK(!b.g.chargeRiseMeasured());
+    CHECK(nearly(b.g.chargeRise(), BatteryGauge::DEFAULT_CHARGE_RISE, 0.001f));
+    CHECK(b.g.percent() == batteryPercentFromVoltage(3.50f - BatteryGauge::DEFAULT_CHARGE_RISE) ||
+          std::abs(b.g.percent() - batteryPercentFromVoltage(3.50f - BatteryGauge::DEFAULT_CHARGE_RISE)) <= 1);
+  }
+  {  // V5.7: restarted 10 min after charging at 39 %; the voltage still says 48 % (29 Nov 2026)
+    BatterySim b;
+    b.g.restoreLevel(39, b.t);
+    b.run(1, false, [&](float) { return 3.73f; });   // the first reading (from 0 to the level)
+    b.resetRange();
+    b.run(30 * 60, false, [&](float s) { return 3.66f + 0.07f * std::exp(-(s + 1.0f) / 600.0f); });
+    std::printf("  restart after charging: kept 39 %%, the voltage said %d %%: %d to %d %% shown\n",
+                batteryPercentFromVoltage(3.73f), b.lowest, b.highest);
+    CHECK(b.highest <= 39);
+    CHECK(b.rises == 0);
+  }
+  {  // A kept level above an emptier battery: the voltage's level
+    BatterySim b;
+    b.g.restoreLevel(80, b.t);
+    b.run(30, false, [&](float) { return 3.60f; });
+    CHECK(b.g.percent() <= batteryPercentFromVoltage(3.60f) + 1);
+  }
+  {  // Not battery readings are ignored
+    BatterySim b;
+    b.run(30, false, [&](float) { return 3.85f; });
+    const int p = b.g.percent();
+    b.g.update(NAN, false, b.t);
+    b.g.update(0.0f, false, b.t + 1000);
+    b.g.update(6.0f, false, b.t + 2000);
+    CHECK(b.g.percent() == p);
+  }
+}
+
 int main() {
   std::printf("SHIRO firmware logic tests\n");
   testSelfTest();
@@ -1495,6 +1691,10 @@ int main() {
   testForearmRule();
   testBenchFalls();
   testBenchMotion();
+  testBatteryCharging();
+  testBatteryChargingBuildUp();
+  testBatteryNoiseAndDrain();
+  testBatteryChargerAndStart();
   testLidarDescriptors();
   testLidarSamples();
   testLidarStream();
