@@ -2013,9 +2013,14 @@
     }
 
     const durationSec = 10;
-    let remainingMs = durationSec * 1000;
     const progressBar = document.getElementById('cal-progress-bar');
     const countdownText = document.getElementById('cal-countdown-text');
+    // Final fixes 2: the bar starts empty every time (it kept 100 % from the last run)
+    if (progressBar) {
+      progressBar.style.transition = 'none';
+      progressBar.style.width = '0%';
+    }
+    if (countdownText) countdownText.innerText = 'Starting...';
 
     // Call server to start calibration window
     try {
@@ -2041,20 +2046,26 @@
       return;
     }
 
-    // Run 100ms countdown timer
+    // Final fixes 2: the bar fills by one linear CSS transition over the whole window, so it
+    // moves smoothly whatever the page is busy with (the map is redrawn all the time); the
+    // countdown text is worked out from the clock, not by counting timer ticks, which fell behind.
+    const totalMs = durationSec * 1000;
+    const startedAt = performance.now();
+    if (progressBar) {
+      void progressBar.offsetWidth;   // apply the empty bar before the transition starts
+      progressBar.style.transition = `width ${totalMs}ms linear`;
+      progressBar.style.width = '100%';
+    }
+    if (countdownText) countdownText.innerText = `${durationSec.toFixed(1)}s remaining`;
     calibrationCountdownInterval = setInterval(() => {
-      remainingMs -= 100;
+      const remainingMs = Math.max(0, totalMs - (performance.now() - startedAt));
       if (remainingMs <= 0) {
-        remainingMs = 0;
         clearInterval(calibrationCountdownInterval);
         calibrationCountdownInterval = null;
-        if (progressBar) progressBar.style.width = '100%';
         if (countdownText) countdownText.innerText = '0.0s - Computing results...';
         setTimeout(fetchCalibrationResults, 600);
-      } else {
-        const pct = Math.min(100, Math.round(((durationSec * 1000 - remainingMs) / (durationSec * 1000)) * 100));
-        if (progressBar) progressBar.style.width = `${pct}%`;
-        if (countdownText) countdownText.innerText = `${(remainingMs / 1000).toFixed(1)}s remaining`;
+      } else if (countdownText) {
+        countdownText.innerText = `${(remainingMs / 1000).toFixed(1)}s remaining`;
       }
     }, 100);
   };
@@ -2237,6 +2248,11 @@
     if (calibrationCountdownInterval) {
       clearInterval(calibrationCountdownInterval);
       calibrationCountdownInterval = null;
+    }
+    const bar = document.getElementById('cal-progress-bar');
+    if (bar) {
+      bar.style.transition = 'none';
+      bar.style.width = '0%';
     }
     const stepSetup = document.getElementById('cal-step-setup');
     const stepProg = document.getElementById('cal-step-progress');
